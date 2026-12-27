@@ -99,6 +99,8 @@ Subscription providers (Codex, Cursor) sign in through a browser. On a server, *
 | `alma-server status` | Show what is connected |
 | `alma-server chat` | Chat in the terminal |
 
+A paired server also asks the router over UPnP to forward a TCP port to it, so the phone can connect directly from outside. Start it with `ALMA_NO_UPNP=1` to turn that off; [the phone guide](/guide/mobile#pair-with-your-computer) has the details.
+
 ## Updates
 
 The server updates itself. Every 30 minutes it checks for a release, downloads and verifies it, and restarts into it once no reply is being written, no scheduled task is due and no herdr agent is working. If a new version fails to start, the previous one keeps running. The phone app's Settings shows the server's version and can install an update right away.
