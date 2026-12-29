@@ -103,6 +103,8 @@ func n3bRowKeyPrefix(kb *strings.Builder, family string, size float32) {
 	kb.WriteByte(0)
 	kb.WriteString(itoa(int(math.Round(float64(size * 1000)))))
 	kb.WriteByte(0)
+	kb.WriteString(hdtFontGen())
+	kb.WriteByte(0)
 }
 
 // n3bTerminalText is TerminalText with no size or family given: in
@@ -407,6 +409,12 @@ func (a *App) n3bSendFiles(st *hdtScreenState, files []n3bFile) {
 		st.n3b.uploading = "image"
 	}
 	b := herdr.ChatBackendOf(st.backend)
+	machine := ""
+	if addr, ok := strings.CutPrefix(st.paneID, "hc:"); ok {
+		if m, _, has := strings.Cut(addr, "/"); has {
+			machine = m
+		}
+	}
 	go func() {
 		var paths []string
 		failed := ""
@@ -426,7 +434,7 @@ func (a *App) n3bSendFiles(st *hdtScreenState, files []n3bFile) {
 			path := ""
 			if err == nil && b != nil {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-				path, err = b.Upload(ctx, data, mime, name)
+				path, err = b.UploadTo(ctx, data, mime, name, machine)
 				cancel()
 			}
 			if err != nil {

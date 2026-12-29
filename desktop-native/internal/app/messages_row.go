@@ -33,6 +33,7 @@ type msgUIState struct {
 	compact  map[string]bool // a compaction divider's summary is open
 	collapse map[string]*msgCollapseState
 	derived  map[string]*msgDerived
+	sig      []byte            // msgDerive's, written over each time
 	failed   map[string]string // a row that panicked: the error boundary
 
 	cullAtEnd bool // the chat list building this row was at its end (msg_toolcull.go)
@@ -412,6 +413,7 @@ func msgThousands(n int) string {
 // cp is a compaction inside this reply (cp_inline.go), drawn where it kept
 // the reply from.
 func (a *App) msgAssistant(c *ui.Context, p *theme.Palette, ts *threadState, m *api.Message, cp *api.Message, streaming, hovered bool) {
+	defer a.msgPassFor(m)() // msg_pass.go
 	d := a.msgDerive(m, streaming)
 	s := a.msgMarkdown(p)
 	a.w5Floor(m, streaming, ui.Column(c)).Children(func() { // w5_floor.go: useLiveHeightFloor's box
@@ -537,7 +539,8 @@ func (a *App) msgAssistant(c *ui.Context, p *theme.Palette, ts *threadState, m *
 func (a *App) msgFooter(c *ui.Context, p *theme.Palette, ts *threadState, m *api.Message, d *msgDerived, hovered bool) {
 	row := ui.Row(c).Margin(9.75, 0, 0, 0).Padding(0, 6.5).GapX(9.75).GapY(2).Wrap().AlignItems(ui.Center).MinHeight(iconBtn)
 	row.Children(func() {
-		a.mzBgAgents(c, p, m) // mz_tools.go: in place of Worked for
+		a.versionNav(c, p, ts, m) // outside the hover actions: it is what says there are other versions
+		a.mzBgAgents(c, p, m)     // mz_tools.go: in place of Worked for
 		a.msgInlineUsage(c, p, ts, m)
 		a.msgHoverActions(c, p, ts, m, d, hovered)
 	})
@@ -570,8 +573,7 @@ func msgWorkedDivider(c *ui.Context, p *theme.Palette, dur string) {
 }
 
 // msgHoverActions is assistantActions without its own margin: copy, read
-// aloud, regenerate, more, the version pager and the time, fading in on
-// row hover.
+// aloud, regenerate, more and the time, fading in on row hover.
 func (a *App) msgHoverActions(c *ui.Context, p *theme.Palette, ts *threadState, m *api.Message, d *msgDerived, hovered bool) {
 	btn := ghostIcon{w: iconBtn, radius: radiusXl, icon: 9.8, fg: p.MutedForeground, hoverBg: p.Muted.Alpha(.5)}
 	row := ui.Row(c).Height(iconBtn).Gap(3.25).AlignItems(ui.Center)
@@ -581,6 +583,7 @@ func (a *App) msgHoverActions(c *ui.Context, p *theme.Palette, ts *threadState, 
 		// n3a_reactions.go
 		a.n3aReactButton(c, p, m, btn)
 		a.ux24ReplyButton(c, p, ts, m, btn) // ux24_reply.go
+		a.cronPostBackButton(c, p, ts, m, btn) // cron_postback.go
 		a.w4CopyButton(c, p, btn, m)        // w4_text.go: completion text; hidden when empty
 		a.msgReadAloud(c, p, btn, m)
 		a.ltButton(c, p, btn) // lt_live.go: Original → Bilingual → Translation
@@ -594,7 +597,6 @@ func (a *App) msgHoverActions(c *ui.Context, p *theme.Palette, ts *threadState, 
 			a.msgMenu = m.ID
 		}
 		a.messageMenu(c, p, ts, m, more)
-		a.versionNav(c, p, ts, m)
 		at := m.CreatedAt
 		if at == "" {
 			at = m.Timestamp

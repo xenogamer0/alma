@@ -60,7 +60,12 @@ type msgPendState struct {
 
 var msgDupSuffix = lazyre.New(`_dup_\d+$`)
 
-func msgCanonCallID(id string) string { return msgDupSuffix.ReplaceAllString(id, "") }
+func msgCanonCallID(id string) string {
+	if !strings.Contains(id, "_dup_") {
+		return id // nearly all: asked for every call on every frame
+	}
+	return msgDupSuffix.ReplaceAllString(id, "")
+}
 
 // msgPending returns the pending state, (re)starting the watchers when the
 // client changed.
@@ -87,7 +92,7 @@ func (a *App) msgPending() *msgPendState {
 		s.client, s.cancel = cl, cancel
 		s.approvals, s.questions = nil, nil
 		go cl.WatchHandoff(ctx, api.HandoffApprovalsWS, func() {
-			a.cgLoad(cl) // chat_grants.go
+			a.cgLoad(cl, "") // chat_grants.go
 			list, err := cl.HandoffApprovals(ctx)
 			if err == nil {
 				a.update(func() {
@@ -102,6 +107,11 @@ func (a *App) msgPending() *msgPendState {
 			a.update(func() {
 				if s.client == cl {
 					a.w6ApprovalResolved(s, f) // w6_approvals.go
+					if f.Type == "mode" && f.ThreadID != "" {
+						a.cgMode(f.ThreadID, f.Mode) // chat_grants.go: set here, on a phone, by "Allow in This Chat"
+					} else if f.Type == "mode" {
+						a.cgDefault(cl, f.Mode) // the default changed in Settings
+					}
 					if f.Type == "show" {
 						var r api.ApprovalRequest
 						if json.Unmarshal(f.Request, &r) == nil {
@@ -200,9 +210,12 @@ func msgDropReq[T any](list []T, rid string, id func(T) string) []T {
 	return out
 }
 
+// msgAnyApproval is whether any call waits for approval at all.
+func (a *App) msgAnyApproval() bool { return a.msgPend != nil && len(a.msgPend.approvals) > 0 }
+
 // msgApprovalFor is the pending approval of a tool call.
 func (a *App) msgApprovalFor(toolCallID string) *api.ApprovalRequest {
-	if a.msgPend == nil || toolCallID == "" {
+	if !a.msgAnyApproval() || toolCallID == "" {
 		return nil
 	}
 	canon := msgCanonCallID(toolCallID)
@@ -391,7 +404,7 @@ func (a *App) msgRespondApproval(r *api.ApprovalRequest, resp api.ApprovalRespon
 				return
 			}
 			if resp.Action == "allow_always" {
-				a.cgLoad(cl) // chat_grants.go
+				a.cgLoad(cl, "") // chat_grants.go
 			}
 			// Ensure settled if RPC finished faster than the hitstop window.
 			if tcid != "" {

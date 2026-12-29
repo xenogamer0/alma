@@ -34,6 +34,7 @@ describe('assembleBasePrompt golden', () => {
                 systemPromptSha256: crypto.createHash('sha256').update(p.systemPrompt).digest('hex'),
                 dynamicContext: p.dynamicContext,
                 fileMemoryContext: p.fileMemoryContext,
+                once: p.once ?? [],
             });
         });
         const got = lines.join('\n') + '\n';
@@ -42,6 +43,18 @@ describe('assembleBasePrompt golden', () => {
             process.stdout.write('GOLDEN-BEGIN\n' + got + 'GOLDEN-END\n');
         }
         expect(got).toBe(fs.readFileSync(GOLDEN, 'utf8'));
+    });
+
+    it('teaches no links to a chat a channel answers in', () => {
+        const cases = JSON.parse(fs.readFileSync(path.join(TESTDATA, 'cases.json'), 'utf8')) as Array<{ name: string; facts: BasePromptFacts }>;
+        const facts = cases.find(c => c.name === 'darwin-plain')!.facts;
+        const app = assembleBasePrompt(facts).systemPrompt;
+        const channel = assembleBasePrompt({ ...facts, channelChat: true }).systemPrompt;
+        for (const s of ['DEEP LINKS', 'WEB LINKS', 'alma://compose']) {
+            expect(app).toContain(s);
+            expect(channel).not.toContain(s);
+        }
+        for (const s of ['SKILLS FIRST', '<notification_protocol>']) expect(channel).toContain(s);
     });
 
     it('gives a headless run (alma run) a task profile: no persona, mood, onboarding or chat-UI sections', () => {
@@ -62,10 +75,12 @@ describe('assembleBasePrompt golden', () => {
             expect(chat.systemPrompt).toContain(s);
             expect(run.systemPrompt).not.toContain(s);
         }
-        for (const s of ['EMOTION SYSTEM', 'FATIGUE', 'SELFIE']) {
+        for (const s of ['EMOTION SYSTEM', 'FATIGUE']) {
             expect(chat.dynamicContext).toContain(s);
             expect(run.dynamicContext).not.toContain(s);
         }
+        expect(chat.once).toEqual(['<selfie_album>\nSELFIE\n</selfie_album>']);
+        expect(run.once).toBeUndefined();
         for (const s of [
             'HEADLESS RUN',
             'LANGUAGE RULE',
@@ -90,11 +105,10 @@ describe('assembleBasePrompt golden', () => {
             expect(facts.companionOff).toBe(true);
             const off = assembleBasePrompt(facts);
             const on = assembleBasePrompt({ ...facts, companionOff: false });
-            for (const s of ['EMOTION SYSTEM', '\n\nS1']) {
-                if (!on.dynamicContext.includes(s)) continue;
-                expect(off.dynamicContext).not.toContain(s);
-            }
+            expect(off.dynamicContext).not.toContain('EMOTION SYSTEM');
+            expect(off.once).toBeUndefined();
             expect(on.dynamicContext).toContain('EMOTION SYSTEM');
+            expect(on.once?.at(-1)).toContain('<selfie_album>');
             for (const s of ['You are Alma — not an assistant', 'PERSONALITY EVOLUTION', 'TRAVEL']) expect(off.systemPrompt).not.toContain(s);
             for (const s of ['<notification_protocol>', 'DEEP LINKS', 'SKILLS FIRST']) expect(off.systemPrompt).toContain(s);
             expect(off.systemPrompt).not.toContain('HEADLESS');
@@ -187,6 +201,7 @@ describe('assembleBasePrompt golden', () => {
             expect(out.systemPrompt).not.toContain(forbidden);
             expect(out.dynamicContext).not.toContain(forbidden);
         }
+        expect(out.once).toBeUndefined();
         expect(out.dynamicContext).toMatch(/^<reminder>Authoritative Local DateTime: .*<\/reminder>$/);
         for (const dynForbidden of ['EMOTION SYSTEM', 'FATIGUE', 'SELFIE', 'ACTIVE TASKS', 'PARENT THREAD']) {
             expect(out.dynamicContext).not.toContain(dynForbidden);

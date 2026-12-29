@@ -24,7 +24,7 @@ final class AppModel {
     /// Every paired Mac, in the order they were paired.
     private(set) var pairings: [Pairing] = []
     private(set) var backend: (any Backend)? {
-        didSet { LiveTranslator.shared.attach(backend) } // Chat/LiveTranslate.swift
+        didSet { if !isAside { LiveTranslator.shared.attach(backend) } } // Chat/LiveTranslate.swift
     }
     private(set) var api: AlmaAPI?
 
@@ -46,10 +46,28 @@ final class AppModel {
     @ObservationIgnored var devPeers: [Pairing] = []
     @ObservationIgnored private var peerBackends: [String: any Backend] = [:]
     @ObservationIgnored private var peerAPIs: [String: AlmaAPI] = [:]
+    /// This one only runs the side chats of another paired computer, beside
+    /// the app whose computer is on screen (`root`): see `aside(on:)`.
+    @ObservationIgnored let isAside: Bool
+    @ObservationIgnored private(set) weak var root: AppModel?
+    /// Kept once made: a side chat's model goes on naming its app.
+    @ObservationIgnored private var asides: [String: AppModel] = [:]
+    @ObservationIgnored private var asideReading: Task<Void, Never>?
+    @ObservationIgnored private var asideRest: Task<Void, Never>?
+    /// How long an aside listens on after its last side chat closed.
+    @ObservationIgnored static var asideRests: Duration = .seconds(30)
+    @ObservationIgnored private var asideRoute: UUID?
+    /// Whether each other computer's Alma runs side chats, as it last said.
+    @ObservationIgnored private var sideAnswers: [String: (yes: Bool, at: Date)] = [:]
+    @ObservationIgnored private var sideAsking: [String: Task<Bool?, Never>] = [:]
     /// Questions the Mac is blocked on right now, newest last.
     private(set) var pendingQuestions: [PendingQuestion] = []
     /// Tool calls (a Bash command, say) waiting on the user's OK, newest last.
     private(set) var pendingApprovals: [PendingApproval] = []
+    /// What Alma's own chats may do without asking.
+    let toolModes = ToolModes()
+    /// Answers begun and not sent yet, by question.
+    @ObservationIgnored private var questionDrafts: [String: [QuestionAnswer]] = [:]
     /// One refresh of each pending list in flight at a time: a trigger that
     /// lands meanwhile asks for one more round, and the `show` / `resolved`
     /// frames that arrive meanwhile are kept to replay over the fetched
@@ -200,9 +218,23 @@ final class AppModel {
     /// The Mac's boards (docs/board.md), for the Boards page.
     let boards = BoardStore()
     private(set) var threadsLoaded = false
-    private(set) var workspaces: [Workspace] = []
+    private(set) var workspaces: [Workspace] = [] {
+        didSet { rootProjects = ThreadProjects(workspaces) }
+    }
+    @ObservationIgnored private var rootProjects = ThreadProjects([])
+    /// Which project each workspace belongs to (Threads/ChatSearch.swift).
+    /// Read through `workspaces`, so that a view that asks follows them.
+    var threadProjects: ThreadProjects {
+        _ = workspaces
+        return rootProjects
+    }
     /// The GTD layout's labels (GET /api/thread-labels).
     private(set) var threadLabels: [ThreadLabel] = []
+    /// The Smart layout's AI-generated categories (GET /api/smart-categories).
+    private(set) var smartCategories = SmartCategoriesState.empty
+    private(set) var smartCategoriesLoaded = false
+    @ObservationIgnored private var smartCategoriesLoading = false
+    @ObservationIgnored private var smartAutoTriggered = false
     /// This Mac's chats as the phone last saw them (see ThreadCache).
     var threadCache: ThreadCache? {
         #if DEBUG
@@ -247,7 +279,8 @@ final class AppModel {
     /// silent while the reader is looking at it. Compared by `threadId`,
     /// which follows a draft into its adopted server id.
     weak var visibleThread: ThreadModel? {
-        didSet { if let id = visibleThread?.threadId { markReplySeen(id) } }
+        // A side chat may be on another computer (`aside(on:)`).
+        didSet { if let m = visibleThread, m.mac == pairing?.id { markReplySeen(m.threadId) } }
     }
     /// Replies that ended while their chat was off screen, and when: the
     /// list's New Replies, until the chat is opened. Kept on this phone.
@@ -362,6 +395,11 @@ final class AppModel {
         // (Discord: Been): the list opened in the Mac's order and then
         // jumped to the phone's own.
         loadPhoneProjectOrder()
+        readMacPrefs(id)
+    }
+
+    /// What was last picked in the composer for that computer.
+    private func readMacPrefs(_ id: String) {
         selectedModel = UserDefaults.standard.string(forKey: MacScope.key("composer.model", id))
         reasoningEffort = UserDefaults.standard.string(forKey: MacScope.key("composer.effort", id))
         fastMode = UserDefaults.standard.string(forKey: MacScope.key("composer.fast", id)).map { $0 == "on" }
@@ -407,6 +445,7 @@ final class AppModel {
     @ObservationIgnored private var bootstrapRetryDelay: Double = 2
 
     init() {
+        isAside = false
         Log.app.info("launch \(Log.deviceLine)")
         pairings = PairingStore.loadAll()
         pairing = pairings.first { $0.id == PairingStore.activeId } ?? pairings.first
@@ -432,6 +471,12 @@ final class AppModel {
         loadMacPrefs()
         if pairing != nil { connect() }
         watchPushMirrors()
+    }
+
+    /// `aside(on:)`'s: nothing of this launch is its to take.
+    private init(asideOf root: AppModel) {
+        isAside = true
+        self.root = root
     }
 
     // MARK: Pairing
@@ -475,6 +520,7 @@ final class AppModel {
         }
         PairingStore.remove(id)
         MacScope.forget(id)
+        CardShareStore.shared.clear(computer: id)
         pairings = PairingStore.loadAll()
         guard isActive else { syncPeerAgents(); return }
         if let next = pairings.first {
@@ -513,6 +559,10 @@ final class AppModel {
         settingsFresh = false
         workspaces = []
         threadLabels = []
+        smartCategories = .empty
+        smartCategoriesLoaded = false
+        smartCategoriesLoading = false
+        smartAutoTriggered = false
         threadsLoaded = false
         models = []
         generatingIds = []
@@ -531,6 +581,8 @@ final class AppModel {
         generatingSeenAt = [:]
         personalRuns.reset()
         boards.reset()
+        CardShareStore.shared.invalidate(computer: pairing?.id)
+        CardShareStore.shared.clear(computer: nil)
         requestedThreadId = nil
         landOnAnswerThreadId = nil
         landOnAnswerAskedAt = nil
@@ -567,42 +619,10 @@ final class AppModel {
         }
         let api = AlmaAPI(backend: b, scope: pairingId)
         self.api = api
-        let socket = ThreadSocket(backend: b)
-        self.socket = socket
         status = .connecting
         listFetches = ListFetches()
         leadFetches = RetriedFetch()
-        connectionGeneration &+= 1
-        eventTask = Task { [weak self] in
-            let events = await socket.events()
-            await socket.start()
-            for await e in events {
-                guard let self, !Task.isCancelled else { return }
-                self.handle(e)
-            }
-        }
-        let qs = HandoffSocket(backend: b, path: "/ws/handoff/user-questions")
-        questionSocket = qs
-        questionTask = Task { [weak self] in
-            let events = await qs.events()
-            await qs.start()
-            for await e in events {
-                guard let self, !Task.isCancelled else { return }
-                self.handleQuestion(e)
-            }
-        }
-        // While the phone listens here, a server with no desktop window
-        // (a headless alma-server) asks the phone instead of refusing.
-        let aps = HandoffSocket(backend: b, path: "/ws/handoff/tool-approvals")
-        approvalSocket = aps
-        approvalTask = Task { [weak self] in
-            let events = await aps.events()
-            await aps.start()
-            for await e in events {
-                guard let self, !Task.isCancelled else { return }
-                self.handleApproval(e)
-            }
-        }
+        listen(to: b)
         // Whose chats the bots' and rooms' are, as last time: with the list
         // below, not after the Mac has answered.
         let known = threadCache
@@ -641,6 +661,51 @@ final class AppModel {
         agents.start()
         syncPeerAgents()
         Task { await self.bootstrap() }
+    }
+
+    /// The sockets a computer's news comes over.
+    private func listen(to b: any Backend) {
+        let socket = ThreadSocket(backend: b)
+        self.socket = socket
+        connectionGeneration &+= 1
+        eventTask = Task { [weak self] in
+            let events = await socket.events()
+            await socket.start()
+            for await e in events {
+                guard let self, !Task.isCancelled else { return }
+                self.handle(e)
+            }
+        }
+        if !isAside { listenForAsks() }
+    }
+
+    /// What a turn there waits on the user for. An aside listens only once
+    /// one of its side chats may run commands: the computer takes a phone
+    /// that listens for one that shows what every chat of it asks.
+    func listenForAsks() {
+        guard questionSocket == nil, let b = backend else { return }
+        let qs = HandoffSocket(backend: b, path: "/ws/handoff/user-questions")
+        questionSocket = qs
+        questionTask = Task { [weak self] in
+            let events = await qs.events()
+            await qs.start()
+            for await e in events {
+                guard let self, !Task.isCancelled else { return }
+                self.handleQuestion(e)
+            }
+        }
+        // While the phone listens here, a server with no desktop window
+        // (a headless alma-server) asks the phone instead of refusing.
+        let aps = HandoffSocket(backend: b, path: "/ws/handoff/tool-approvals")
+        approvalSocket = aps
+        approvalTask = Task { [weak self] in
+            let events = await aps.events()
+            await aps.start()
+            for await e in events {
+                guard let self, !Task.isCancelled else { return }
+                self.handleApproval(e)
+            }
+        }
     }
 
     // MARK: Every computer's agents
@@ -743,6 +808,8 @@ final class AppModel {
             model.stop()
             peerAgents[id] = nil
             peerAPIs[id] = nil
+            asides[id]?.closeAside()
+            sideAnswers[id] = nil
             let b = peerBackends.removeValue(forKey: id)
             Task { await b?.shutdown() }
         }
@@ -783,9 +850,11 @@ final class AppModel {
                 model.kick()
             }
         }
+        for a in asides.values where a.socket != nil { a.resume() }
     }
 
-    func disconnect() {
+    /// Hangs up what `listen` opened.
+    private func stopListening() -> Task<Void, Never> {
         eventTask?.cancel()
         eventTask = nil
         questionTask?.cancel()
@@ -795,11 +864,24 @@ final class AppModel {
         let s = socket
         let q = questionSocket
         let ap = approvalSocket
-        let b = backend
-        Task {
+        socket = nil
+        questionSocket = nil
+        approvalSocket = nil
+        pendingQuestions = []
+        pendingApprovals = []
+        toolModes.clear()
+        return Task {
             await s?.stop()
             await q?.stop()
             await ap?.stop()
+        }
+    }
+
+    func disconnect() {
+        let b = backend
+        let quiet = stopListening()
+        Task {
+            await quiet.value
             await b?.shutdown()
         }
         agents?.stop()
@@ -810,16 +892,12 @@ final class AppModel {
         bootstrapRetryDelay = 2
         leadFetches.stop()
         linkDownAt = nil
-        socket = nil
-        questionSocket = nil
-        pendingQuestions = []
-        approvalSocket = nil
-        pendingApprovals = []
         backend = nil
         route = nil
         road = nil
         api = nil
         threadModels = [:]
+        lastSideChats = [:]
         bots.clear()
     }
 
@@ -940,6 +1018,7 @@ final class AppModel {
     @ObservationIgnored private var leadFetches = RetriedFetch()
 
     private func bootstrap() async {
+        if isAside { return await readAside() }
         await listFetches.run(.bootstrap) { [weak self] k in await self?.fetchList(k) }
         Task { await refreshActiveLeads() }
     }
@@ -1198,7 +1277,7 @@ final class AppModel {
     /// Asks the computer every two seconds until it is back from the
     /// restart: nothing else would. Through the relay the phone's own link
     /// may outlive the computer's restart, so no connect or resume comes to
-    /// ask again, and Settings said "Restarting to Update…" beside the old
+    /// ask again, and Settings said "Restarting to update…" beside the old
     /// version long after the computer was back on the new one.
     private func followDesktopRestart(_ restart: DesktopRestart) {
         desktopRestartPoll?.cancel()
@@ -1476,12 +1555,19 @@ final class AppModel {
     /// This launch has read the computer's settings.
     var settingsKnown: Bool { settingsFresh }
 
-    /// The order the list shows projects in: the phone's own once the
-    /// reader has arranged them, the Mac's otherwise.
     /// Root, durable workspaces: the projects a chat can be started in.
     var projectWorkspaces: [Workspace] {
         workspaces.filter { !$0.isSession && !$0.isTemporary && !$0.isWorktree && $0.parentWorkspaceId == nil }
     }
+    /// The same in the order the list shows them. Kept until a project or
+    /// the order changes: the chat list asks at every render.
+    var orderedProjects: [Workspace] {
+        projectsKept(0) { ThreadGrouping.ordered(projectWorkspaces, order: projectOrder, id: \.id, name: \.displayName) }
+    }
+    @ObservationIgnored private let projectsKept = ObservedMemo<Int, [Workspace]>()
+
+    /// The order the list shows projects in: the phone's own once the
+    /// reader has arranged them, the Mac's otherwise.
     var projectOrder: [String] {
         if let phoneProjectOrder { return phoneProjectOrder }
         if !settingsFresh, let key = macProjectOrderKey, let kept = UserDefaults.standard.stringArray(forKey: key) { return kept }
@@ -1678,7 +1764,7 @@ final class AppModel {
     }
 
     func workspace(for thread: ChatThread) -> Workspace? {
-        ThreadGrouping.project(for: thread, in: workspaces)
+        threadProjects.project(for: thread)
     }
 
     // MARK: Threads
@@ -1756,6 +1842,10 @@ final class AppModel {
         return m
     }
 
+    /// The side chat last open beside each chat or agent session, by what it
+    /// is beside: asked for again, that one opens (SideChatPage.swift).
+    @ObservationIgnored var lastSideChats: [String: (id: String, side: SideChat)] = [:]
+
     /// The draft's server row landed: route its events under the real id.
     func adoptDraft(_ m: ThreadModel, as id: String) {
         threadModels[id] = m
@@ -1779,6 +1869,7 @@ final class AppModel {
     /// page refilled from the Mac and landed at the end instead of where
     /// the reader left it.
     func holdThreadModel(_ m: ThreadModel) {
+        if isAside { wakeAside() }
         // The page takes over the hold the touch had.
         if m === readied { takeReadied(); return }
         modelHolds[ObjectIdentifier(m), default: 0] += 1
@@ -1792,6 +1883,7 @@ final class AppModel {
         if left > 0 { modelHolds[key] = left; return }
         modelHolds[key] = nil
         releaseThreadModel(m)
+        restAside()
     }
 
     func isHolding(_ m: ThreadModel) -> Bool { (modelHolds[ObjectIdentifier(m)] ?? 0) > 0 }
@@ -1822,6 +1914,7 @@ final class AppModel {
         // Gone some other way (deleted, unpaired): nothing left to release.
         let open = Set(openThreadModels().map(ObjectIdentifier.init))
         settling.formIntersection(open)
+        restAside()
     }
 
     func createThread(title: String, workspaceId: String? = nil, noProject: Bool = false) async throws -> ChatThread {
@@ -1842,6 +1935,24 @@ final class AppModel {
         }
         upsert(t)
         return t
+    }
+
+    /// A row a side chat made with its first question.
+    func takeCreated(_ t: ChatThread) { upsert(t) }
+
+    /// Where an agent session a side chat is about runs now, on whichever
+    /// computer has it: the pane it was started in, else any other one with
+    /// that session. Nil once no pane has it open.
+    func sidePane(_ a: SideAgent) -> (computer: String?, pane: HerdrPane, backend: any Backend)? {
+        let named: String? = a.host == SideAgent.localHost ? nil : a.host
+        // A name the desktop gave another computer says nothing here: the
+        // session's id does.
+        for computer in [named, nil] + peerAgents.keys.sorted().map(Optional.some) {
+            guard let agents = agents(on: computer) else { continue }
+            let panes = agents.snapshot.panes.filter { $0.hasChat && $0.sessionID == a.session }
+            if let p = panes.first(where: { $0.id == a.pane }) ?? panes.first { return (computer, p, agents.backend) }
+        }
+        return nil
     }
 
     /// Make a folder on the computer a project (or find the project it
@@ -2098,6 +2209,7 @@ final class AppModel {
         guard let api else { return }
         if let i = threads.firstIndex(where: { $0.id == id }) { threads[i].model = model }
         threadModels[id]?.applyModel(model)
+        guard !id.hasPrefix("draft-") else { return }
         do {
             try await api.updateThread(id, fields: ["model": .string(model), "skipUpdatedAt": .bool(true)])
         } catch {
@@ -2113,6 +2225,7 @@ final class AppModel {
         guard let api else { return }
         if let i = threads.firstIndex(where: { $0.id == id }) { threads[i].reasoningEffort = effort }
         threadModels[id]?.applyEffort(effort)
+        guard !id.hasPrefix("draft-") else { return }
         do {
             try await api.updateThread(id, fields: ["reasoningEffort": .string(effort), "skipUpdatedAt": .bool(true)])
         } catch {
@@ -2160,6 +2273,7 @@ final class AppModel {
         guard let api else { return }
         if let i = threads.firstIndex(where: { $0.id == id }) { threads[i].speed = speed }
         threadModels[id]?.applySpeed(speed)
+        guard !id.hasPrefix("draft-") else { return }
         do {
             try await api.updateThread(id, fields: .object(speed.fields))
         } catch {
@@ -2413,6 +2527,12 @@ final class AppModel {
     /// `replyFinishedAt`: the tap was on a "reply finished" notification
     /// delivered then.
     func open(threadId: String, mac: String? = nil, push: Bool = false, replyFinishedAt: Date? = nil) {
+        if isAside {
+            guard let root else { return }
+            if let id = pairing?.id, mac == nil || mac == pairing?.pushKey { root.switchTo(id) }
+            root.open(threadId: threadId, push: push, replyFinishedAt: replyFinishedAt)
+            return
+        }
         var threadId = threadId
         if let mac, pairing?.pushKey != mac, let other = pairings.first(where: { $0.pushKey == mac }) {
             if threadId.hasPrefix(AgentRoute.panePrefix), peerAgents[other.id] != nil {
@@ -2514,6 +2634,33 @@ final class AppModel {
         pendingQuestions.filter { $0.threadId == threadId }
     }
 
+    /// What the chat `threadId` shows over its composer to answer: all it
+    /// waits on, and in the `personal` chat what Alma's background runs ask.
+    func composerQuestions(threadId: String, personal: Bool) -> [PendingQuestion] {
+        composerAsks(pendingQuestions, threadId: threadId, personal: personal)
+    }
+
+    private func composerAsks<T: AsksInChat>(_ all: [T], threadId: String, personal: Bool) -> [T] {
+        guard !all.isEmpty else { return [] }
+        guard personal else { return ComposerApprovals.waiting(all, threadId: threadId) }
+        let runThreads = personalRuns.byThread
+        return ComposerApprovals.waiting(all, threadId: threadId) { t in
+            runThreads[t] != nil || threads.contains { $0.id == t && $0.isBackgroundRun }
+        }
+    }
+
+    /// The answers begun for a question, one for each it asks.
+    func questionDraft(_ q: PendingQuestion) -> [QuestionAnswer] {
+        if let kept = questionDrafts[q.requestId], kept.count == q.questions.count { return kept }
+        return q.questions.map { _ in QuestionAnswer() }
+    }
+
+    /// Kept until the question is over: leaving the chat, a lost link or a
+    /// send that failed takes nothing away.
+    func keepQuestionDraft(_ answers: [QuestionAnswer], for requestId: String) {
+        questionDrafts[requestId] = answers.contains(where: \.isAnswered) ? answers : nil
+    }
+
     private func handleQuestion(_ e: HandoffEvent) {
         switch e {
         case .connected:
@@ -2525,6 +2672,9 @@ final class AppModel {
         case .resolved(let rid):
             if refreshingQuestions { questionEventsDuringRefresh.append(e) }
             pendingQuestions.removeAll { $0.requestId == rid }
+            questionDrafts[rid] = nil
+        case .mode:
+            break
         }
     }
 
@@ -2535,7 +2685,7 @@ final class AppModel {
             if let i = list.firstIndex(where: { $0.requestId == q.requestId }) { list[i] = q } else { list.append(q) }
         case .resolved(let rid):
             list.removeAll { $0.requestId == rid }
-        case .connected:
+        case .connected, .mode:
             break
         }
     }
@@ -2574,6 +2724,8 @@ final class AppModel {
                 questionEventsDuringRefresh = []
                 for e in events { applyQuestionEvent(e, to: &next) }
                 pendingQuestions = next
+                let waiting = Set(next.map(\.requestId))
+                questionDrafts = questionDrafts.filter { waiting.contains($0.key) }
             }
             if self.api == nil { return }
         } while questionsRefreshAgain
@@ -2609,18 +2761,14 @@ final class AppModel {
     /// all it waits on, and in the `personal` chat what Alma's background
     /// runs wait on too (Discord: fan).
     func composerApprovals(threadId: String, personal: Bool) -> [PendingApproval] {
-        guard !pendingApprovals.isEmpty else { return [] }
-        guard personal else { return ComposerApprovals.waiting(pendingApprovals, threadId: threadId) }
-        let runThreads = personalRuns.byThread
-        return ComposerApprovals.waiting(pendingApprovals, threadId: threadId) { t in
-            runThreads[t] != nil || threads.contains { $0.id == t && $0.isBackgroundRun }
-        }
+        composerAsks(pendingApprovals, threadId: threadId, personal: personal)
     }
 
     private func handleApproval(_ e: HandoffEvent) {
         switch e {
         case .connected:
             Task { await refreshPendingApprovals() }
+            toolModes.connected()
         case .show(let json):
             if refreshingApprovals { approvalEventsDuringRefresh.append(e) }
             guard let a = PendingApproval(json) else { return }
@@ -2628,6 +2776,10 @@ final class AppModel {
         case .resolved(let rid):
             if refreshingApprovals { approvalEventsDuringRefresh.append(e) }
             pendingApprovals.removeAll { $0.requestId == rid }
+        case .mode(let id, let mode):
+            guard let mode = ToolMode(rawValue: mode) else { return }
+            // No chat: the default of them all.
+            if id.isEmpty { toolModes.heardDefault(mode) } else { toolModes.heard(id, mode) }
         }
     }
 
@@ -2638,7 +2790,7 @@ final class AppModel {
             if let i = list.firstIndex(where: { $0.requestId == a.requestId }) { list[i] = a } else { list.append(a) }
         case .resolved(let rid):
             list.removeAll { $0.requestId == rid }
-        case .connected:
+        case .connected, .mode:
             break
         }
     }
@@ -2750,6 +2902,8 @@ final class AppModel {
     private func handle(_ e: ThreadEvent) {
         CompactionHeal.note(e.type, e.data, in: &compactingIds)
         switch e.type {
+        case let type where isAside && Self.asideSkips.contains(type):
+            break
         case "sync_connected":
             syncConnectedGen &+= 1
             if let down = linkDownAt {
@@ -2771,11 +2925,13 @@ final class AppModel {
             // while the link was down: its version and updater are asked
             // again, not kept from before.
             if threadsLoaded { Task { await refreshDesktopUpdate() } }
-            // Runs may have moved on while the link was down.
-            personalRuns.changed(api: api)
-            // Cards too.
-            boards.changed(boardId: nil, api: api)
-            bots.scheduleRefresh(api, restart: true)
+            if !isAside {
+                // Runs may have moved on while the link was down.
+                personalRuns.changed(api: api)
+                // Cards too.
+                boards.changed(boardId: nil, api: api)
+                bots.scheduleRefresh(api, restart: true)
+            }
             refreshContextUsage()
         case "sync_disconnected":
             Log.app.info("sync_disconnected")
@@ -2894,6 +3050,7 @@ final class AppModel {
             if let t = ChatThread(e.data) {
                 // A herdr follow-up posts back to the main conversation: not listed (X: @khoilv).
                 if Self.isHerdrFollowUp(e.data) { break }
+                if isAside, !threads.contains(where: { $0.id == t.id }) { break }
                 upsert(t)
             }
         case "context_usage_update":
@@ -2928,9 +3085,14 @@ final class AppModel {
         case "board_changed":
             // The payload names the board (none: the list); what's shown is refetched.
             boards.changed(boardId: e.data["boardId"]?.string, api: api)
+        case "card_share_updated":
+            CardShareStore.shared.applyEvent(e.data, computer: pairing?.id)
         case "workspace_created", "workspace_updated", "workspace_deleted":
             // Same as the desktop hook: the payload is a hint, the list is the truth.
             Task { await refreshWorkspaces() }
+        case "smart_categories_updated":
+            smartCategories = SmartCategoriesState(e.data)
+            smartCategoriesLoaded = true
         default:
             break
         }
@@ -2945,9 +3107,77 @@ final class AppModel {
 // MARK: New Replies
 
 extension AppModel {
+    func resetSmartAutoTrigger() {
+        smartAutoTriggered = false
+    }
+
+    func loadSmartCategories(autoClassify: Bool = false) async {
+        guard let api, !smartCategoriesLoading else {
+            if autoClassify, smartCategoriesLoaded {
+                await maybeAutoClassifySmart()
+            }
+            return
+        }
+        smartCategoriesLoading = true
+        defer { smartCategoriesLoading = false }
+        if let state = try? await api.smartCategories(), self.api === api {
+            smartCategories = state
+            smartCategoriesLoaded = true
+        }
+        if autoClassify {
+            await maybeAutoClassifySmart()
+        }
+    }
+
+    private func maybeAutoClassifySmart() async {
+        guard !smartAutoTriggered, !smartCategories.running, smartCategories.errorCode != "no_tool_model" else { return }
+        let ids = threads.filter { !$0.isArchived && !$0.isBackgroundRun }.map(\.id)
+        guard smartCategories.hasUnassigned(ids: ids) else { return }
+        smartAutoTriggered = true
+        await classifySmartCategories(mode: "incremental")
+    }
+
+    func classifySmartCategories(mode: String = "recluster") async {
+        guard let api else { return }
+        let lang = Locale.preferredLanguages.first ?? ""
+        if let state = try? await api.classifySmartCategories(mode: mode, language: lang), self.api === api {
+            smartCategories = state
+            smartCategoriesLoaded = true
+        }
+    }
+
+    func assignSmartCategory(threadId: String, categoryId: String) async {
+        guard let api else { return }
+        if let state = try? await api.assignSmartCategory(threadId: threadId, categoryId: categoryId), self.api === api {
+            smartCategories = state
+            smartCategoriesLoaded = true
+        }
+    }
+
+    func renameSmartCategory(id: String, name: String) async {
+        guard let api else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let state = try? await api.renameSmartCategory(id: id, name: trimmed), self.api === api {
+            smartCategories = state
+            smartCategoriesLoaded = true
+        }
+    }
+
+    func removeSmartCategory(id: String) async {
+        guard let api else { return }
+        if let state = try? await api.removeSmartCategory(id: id), self.api === api {
+            smartCategories = state
+            smartCategoriesLoaded = true
+        }
+    }
+}
+
+extension AppModel {
     private var unseenKey: String { MacScope.active("threads.unseen") }
 
     func loadUnseenReplies() {
+        guard !isAside else { return }
         let known = Set(threads.map(\.id))
         let stored = ThreadLater.decode(UserDefaults.standard.string(forKey: unseenKey) ?? "")
         unseenReplies = stored.filter { (known.isEmpty || known.contains($0.key)) && !shouldSuppressLeadChildUnread($0.key) }
@@ -3007,6 +3237,7 @@ extension AppModel {
 
     /// A reply ended; unless its chat is on screen, it waits under New Replies.
     func noteReplyEnded(_ id: String, at: Date = .now) {
+        guard !isAside else { return }
         // Ended in front of the person: read, on the other devices too.
         guard visibleThread?.threadId != id else { return postRead(id) }
         guard !shouldSuppressLeadChildUnread(id) else { return }
@@ -3021,6 +3252,7 @@ extension AppModel {
     }
 
     func markReplySeen(_ id: String) {
+        guard !isAside else { return }
         var read = ThreadLater.decode(UserDefaults.standard.string(forKey: readKey) ?? "")
         read[id] = Self.ceilToSecond(.now)
         let known = Set(threads.map(\.id))
@@ -3208,6 +3440,176 @@ extension AppModel {
     }
 }
 #endif
+
+// MARK: - Side chats on another computer
+
+/// A side chat about an agent on a paired computer that is not on screen
+/// runs in that computer's own Alma: the session, its folder and the models
+/// are there, and its desktop shows the same side chats. Its page has an
+/// AppModel of its own (`isAside`) over the link the agents list keeps to
+/// that computer. It knows the side chats open on it and nothing else: no
+/// chat list, notifications, bots or boards.
+extension AppModel {
+    /// What that computer says about chats an aside does not show.
+    nonisolated static let asideSkips: Set<String> = [
+        "lead_changed", "personal_state_changed", "bot_state_changed", "room_state_changed", "thread_read", "pats_updated",
+        "legion_changed", "board_changed", "workspace_created", "workspace_updated", "workspace_deleted",
+    ]
+    /// An Alma without side chats is asked again after this: it updates.
+    nonisolated static let sideAnswerStays: TimeInterval = 300
+
+    /// Whether `computer`'s Alma runs side chats; nil until it has said.
+    func runsSideChats(_ computer: String) -> Bool? {
+        guard let a = sideAnswers[computer], a.yes || Date().timeIntervalSince(a.at) < Self.sideAnswerStays else { return nil }
+        return a.yes
+    }
+
+    @discardableResult
+    func askRunsSideChats(_ computer: String) async -> Bool? {
+        if let known = runsSideChats(computer) { return known }
+        if let asking = sideAsking[computer] { return await asking.value }
+        guard let api = api(on: computer) else { return nil }
+        let asking = Task { @MainActor [weak self] () -> Bool? in
+            // Not to be reached now says nothing about it.
+            guard let list = try? await api.keepsSideChats() else { return nil }
+            self?.sideAnswers[computer] = (list, Date())
+            return list
+        }
+        sideAsking[computer] = asking
+        let said = await asking.value
+        sideAsking[computer] = nil
+        return said
+    }
+
+    /// Waits for that answer, a moment at the most.
+    func settleRunsSideChats(_ computer: String, within: Duration = .seconds(4)) async {
+        await Self.wait(for: Task { await askRunsSideChats(computer) }, within: within)
+    }
+
+    /// The app `computer`'s side chats have, listening to it from here on.
+    func aside(on computer: String) -> AppModel? {
+        guard !isAside, let agents = peerAgents[computer], let api = api(on: computer),
+              let pairing = peerPairings.first(where: { $0.id == computer }) else { return nil }
+        let there = asides[computer] ?? AppModel(asideOf: self)
+        asides[computer] = there
+        if there.backend !== api.backend {
+            there.closeAside()
+            there.openAside(pairing, api: api, agents: agents)
+        }
+        there.wakeAside()
+        // The ask may open one kept on the computer on screen instead.
+        there.restAside()
+        return there
+    }
+
+    private func openAside(_ pairing: Pairing, api: AlmaAPI, agents: AgentsModel) {
+        self.pairing = pairing
+        pairings = [pairing]
+        backend = api.backend
+        self.api = api
+        self.agents = agents
+        status = .connecting
+        readMacPrefs(pairing.id)
+        if let relay = api.backend as? RelayBackend {
+            // Back, or moved between the relay and the LAN: dial now.
+            let onRoute: @Sendable (TunnelRoute?, DirectRoad?) -> Void = { [weak self] r, _ in
+                guard r != nil else { return }
+                Task { @MainActor in
+                    guard let self else { return }
+                    await self.socket?.redialNow()
+                    await self.questionSocket?.redialNow()
+                    await self.approvalSocket?.redialNow()
+                }
+            }
+            Task { [weak self] in
+                let id = await relay.tunnel.observeRoute(onRoute)
+                if let self, self.backend === relay { self.asideRoute = id } else { await relay.tunnel.removeRouteObserver(id) }
+            }
+        }
+    }
+
+    private func wakeAside() {
+        asideRest?.cancel()
+        asideRest = nil
+        guard socket == nil, let backend else { return }
+        listen(to: backend)
+        Task { await readAside() }
+    }
+
+    /// Its models and settings, until they are here.
+    private func readAside() async {
+        if let asideReading { return await asideReading.value }
+        let reading = Task { @MainActor [weak self] in
+            var pause = 1.0
+            while let self, let api = self.api, self.socket != nil {
+                async let settings = try? api.settings()
+                async let models = try? api.models()
+                if let s = await settings, let m = await models, self.api === api {
+                    self.adoptSettings(s)
+                    if !m.isEmpty { self.models = m }
+                    if self.selectedModel == nil || !m.contains(where: { $0.id == self.selectedModel }) {
+                        self.selectedModel = s.defaultModel ?? m.first?.id
+                    }
+                    self.status = .online
+                    return
+                }
+                try? await Task.sleep(for: .seconds(pause))
+                pause = min(pause * 2, 10)
+            }
+        }
+        asideReading = reading
+        await reading.value
+        if asideReading == reading { asideReading = nil }
+    }
+
+    /// A question asked as the page opens waits for the computer's models: a
+    /// side chat made without one would not have the one picked there.
+    func asideReady() async {
+        guard isAside, models.isEmpty else { return }
+        await Self.wait(for: Task { await readAside() }, within: .seconds(8))
+    }
+
+    /// The last side chat on it was closed: it stops listening, unless one
+    /// opens again soon.
+    private func restAside() {
+        guard isAside, socket != nil, threadModels.isEmpty, asideRest == nil else { return }
+        asideRest = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.asideRests)
+            guard !Task.isCancelled, let self else { return }
+            self.asideRest = nil
+            if self.threadModels.isEmpty { _ = self.stopListening() }
+        }
+    }
+
+    /// The computer is on screen now, or no longer paired.
+    private func closeAside() {
+        guard backend != nil else { return }
+        asideRest?.cancel()
+        asideRest = nil
+        let quiet = stopListening()
+        if let relay = backend as? RelayBackend, let id = asideRoute {
+            Task { await quiet.value; await relay.tunnel.removeRouteObserver(id) }
+        }
+        asideRoute = nil
+        // Its models reach nothing from here on.
+        pairing = nil
+        pairings = []
+        agents = nil
+        api = nil
+        backend = nil
+        threadModels = [:]
+        lastSideChats = [:]
+        status = .unpaired
+    }
+
+    /// Returns when `work` has, or after `within`.
+    private static func wait<T: Sendable>(for work: Task<T, Never>, within: Duration) async {
+        let (done, c) = AsyncStream<Void>.makeStream()
+        let ends = [Task { _ = await work.value; c.finish() }, Task { try? await Task.sleep(for: within); c.finish() }]
+        for await _ in done {}
+        ends[1].cancel()
+    }
+}
 
 // MARK: - Presence of the other computers
 

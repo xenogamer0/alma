@@ -26,9 +26,12 @@ enum class Feature(val id: String, private val title: String) {
     Bots("bots", "Bots & Rooms"),
     Boards("boards", "Boards"),
     Legion("legion", ""),
+    Quota("quota", "Quota left"),
     Goals("goals", "Goals & Loops"),
+    PermissionMode("permissionMode", "Permission mode"),
     ScheduledSend("scheduledSend", "Schedule a Send"),
     PromptOptimize("promptOptimize", "Optimize prompt"),
+    SideChat("sideChat", "Side Chat"),
     /** Ship and its menu over an agent chat's composer; the desktop has none. */
     Ship("ship", "Ship"),
     Git("git", "Changes & Git"),
@@ -41,8 +44,8 @@ enum class Feature(val id: String, private val title: String) {
 
     companion object {
         val groups = listOf(
-            "Lists" to listOf(Bots, Boards, Legion),
-            "Chat" to listOf(Goals, ScheduledSend, PromptOptimize, Ship),
+            "Lists" to listOf(Bots, Boards, Legion, Quota),
+            "Chat" to listOf(Goals, PermissionMode, ScheduledSend, PromptOptimize, SideChat, Ship),
             "Tools" to listOf(Git, Terminal, Browser, Outputs, Simulator),
         )
 
@@ -69,7 +72,7 @@ fun AppSettings.shows(f: Feature): Boolean = f.id !in hiddenFeatures
 
 @Composable
 fun FeaturesSettings(app: AppModel) {
-    SettingsPageScaffold("Features to Show") {
+    SettingsPageScaffold("Features to show") {
         for ((title, items) in Feature.groups) {
             IosSection(header = title) {
                 for (f in items) {

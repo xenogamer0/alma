@@ -208,6 +208,30 @@ class AlmaApi(val backend: Backend, val scope: String? = null, disk: DiskCache? 
         val s = scope ?: return
         val path = backendImagePath(url)?.takeIf { isImmutable(it) } ?: return
         d.remove(DiskCache.key(s, path, ""))
+        d.remove(DiskCache.key(s, path, SMALL_COPY))
+    }
+
+    /**
+     * The picture as a chat needs it to draw it [tall] pixels high. A
+     * computer's screenshot is a megabyte and more, of which a phone shows a
+     * third, and over the relay all of it was waited for (#707). Opening,
+     * saving and sharing ask for the picture itself, [imageData]; once that is
+     * here the chat uses it too. An older computer sends the picture whichever
+     * is asked for, and it is kept as what it is. Port of iOS `chatImageData`.
+     */
+    suspend fun chatImageData(url: String, tall: Int): ByteArray {
+        val path = (if (tall > 0 && !url.startsWith("data:")) backendImagePath(url) else null)
+            ?.takeIf { hasSmallCopy(it) } ?: return imageData(url)
+        val ask = path + (if ('?' in path) "&" else "?") + "preview=$tall"
+        val d = disk
+        if (scope == null || d == null || !isImmutable(path)) return check(backend.get(ask)).body
+        val whole = DiskCache.key(scope, path, "")
+        val small = DiskCache.key(scope, path, SMALL_COPY)
+        withContext(Dispatchers.IO) { d.data(whole) ?: d.data(small) }?.let { return it }
+        val answer = check(backend.get(ask))
+        val isSmall = answer.headers.keys.any { it.equals("x-alma-preview", ignoreCase = true) }
+        withContext(Dispatchers.IO) { d.store(answer.body, if (isSmall) small else whole) }
+        return answer.body
     }
 
     suspend fun health(): Boolean {
@@ -721,6 +745,37 @@ class AlmaApi(val backend: Backend, val scope: String? = null, disk: DiskCache? 
     suspend fun setAutoApproveToolRequests(on: Boolean): Boolean =
         backend.put("/api/settings", JsonValue.Obj(mapOf("security" to JsonValue.Obj(mapOf("autoApproveToolRequests" to JsonValue.Bool(on)))))).isOK
 
+    // Smart Classification (/api/smart-categories)
+
+    suspend fun smartCategories(): me.yetone.alma.threads.SmartCategoriesState =
+        me.yetone.alma.threads.SmartCategoriesState.from(check(backend.get("/api/smart-categories")).json)
+
+    suspend fun classifySmartCategories(
+        mode: String = "incremental",
+        language: String = "",
+    ): me.yetone.alma.threads.SmartCategoriesState {
+        val fields = mutableListOf<Pair<String, Any?>>("mode" to mode)
+        if (language.isNotEmpty()) fields += "language" to language
+        return me.yetone.alma.threads.SmartCategoriesState.from(
+            check(backend.post("/api/smart-categories/classify", JsonValue.of(*fields.toTypedArray()))).json,
+        )
+    }
+
+    suspend fun assignSmartCategory(threadId: String, categoryId: String): me.yetone.alma.threads.SmartCategoriesState =
+        me.yetone.alma.threads.SmartCategoriesState.from(
+            check(backend.put("/api/smart-categories", JsonValue.of("assign" to JsonValue.of("id" to threadId, "categoryId" to categoryId)))).json,
+        )
+
+    suspend fun renameSmartCategory(id: String, name: String): me.yetone.alma.threads.SmartCategoriesState =
+        me.yetone.alma.threads.SmartCategoriesState.from(
+            check(backend.put("/api/smart-categories", JsonValue.of("rename" to JsonValue.of("id" to id, "name" to name)))).json,
+        )
+
+    suspend fun removeSmartCategory(id: String): me.yetone.alma.threads.SmartCategoriesState =
+        me.yetone.alma.threads.SmartCategoriesState.from(
+            check(backend.put("/api/smart-categories", JsonValue.of("remove" to JsonValue.of("id" to id)))).json,
+        )
+
     companion object {
         const val THREAD_LIST_PATH = "/api/threads?fields=list&delta=1"
         private const val UNRESERVED = "-._~"
@@ -752,6 +807,14 @@ class AlmaApi(val backend: Backend, val scope: String? = null, disk: DiskCache? 
         fun isImmutable(path: String): Boolean =
             (path.startsWith("/api/gallery/cache/") || path.startsWith("/api/herdr/image/") || path.startsWith("/api/bots/pictures/")) &&
                 !path.contains('?')
+
+        /** The disk cache's version of a picture's small copy, beside "" for the picture itself. */
+        const val SMALL_COPY = "small"
+
+        /** Whether the computer makes a small copy of the picture at [path]. */
+        fun hasSmallCopy(path: String): Boolean =
+            path.startsWith("/api/gallery/cache/") || path.startsWith("/api/files-abs-binary?") ||
+                path.startsWith("/api/herdr/image/") || path.startsWith("/api/herdr/sent?") || path.startsWith("/api/herdr/file?")
 
         /** `http://localhost:23001/api/gallery/cache/x.png` → `/api/gallery/cache/x.png` */
         /**

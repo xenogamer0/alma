@@ -151,6 +151,7 @@ func (s *Service) OpenChatStream(pane, from string, send func(*jsonx.Object)) (*
 					c.tools[it.Tool.ID()] = it
 				}
 			}
+			t.KeepSaid(c.tools, page.Items)
 			c.watchAgents(page.Items)
 			c.finished(page.Items)
 		}
@@ -305,6 +306,7 @@ func (c *ChatStream) sendQueue() {
 		if err != nil {
 			return
 		}
+		markEditable(q, c.r.agyQueue.askedOf(c.pane))
 		c.sayQueue(q)
 	}
 	// A reply or a /model or /effort changes what the picker shows.

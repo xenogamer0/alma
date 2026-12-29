@@ -47,6 +47,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/browserrelay"
 	"github.com/yetone/alma/server-go/internal/bun"
 	"github.com/yetone/alma/server-go/internal/capturehost"
+	"github.com/yetone/alma/server-go/internal/cards"
 	"github.com/yetone/alma/server-go/internal/channels"
 	"github.com/yetone/alma/server-go/internal/chanops"
 	"github.com/yetone/alma/server-go/internal/chatsend"
@@ -86,6 +87,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/herdrsock"
 	"github.com/yetone/alma/server-go/internal/hooks"
 	"github.com/yetone/alma/server-go/internal/httpx"
+	"github.com/yetone/alma/server-go/internal/iabchrome"
 	"github.com/yetone/alma/server-go/internal/iabhost"
 	"github.com/yetone/alma/server-go/internal/iabstate"
 	"github.com/yetone/alma/server-go/internal/idempotent"
@@ -117,6 +119,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/pip"
 	"github.com/yetone/alma/server-go/internal/plan"
 	"github.com/yetone/alma/server-go/internal/planmode"
+	"github.com/yetone/alma/server-go/internal/pluginchannels"
 	"github.com/yetone/alma/server-go/internal/plugins"
 	"github.com/yetone/alma/server-go/internal/pluginspath"
 	"github.com/yetone/alma/server-go/internal/poppy"
@@ -143,6 +146,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/skills"
 	"github.com/yetone/alma/server-go/internal/skillspath"
 	"github.com/yetone/alma/server-go/internal/smallws"
+	"github.com/yetone/alma/server-go/internal/smartclassify"
 	"github.com/yetone/alma/server-go/internal/soulgrow"
 	"github.com/yetone/alma/server-go/internal/startup"
 	"github.com/yetone/alma/server-go/internal/store"
@@ -228,6 +232,7 @@ type Server struct {
 	Plugins   *plugins.Service // B94
 	Health    *health.Service
 	soulGrow  *soulgrow.Service
+	smartAlma *smartclassify.Service
 	SettingsW *wshub.Channel
 	SmallWS   *smallws.Hubs // G9: /ws/memory, /ws/skills, /ws/mcp-resources, /ws/debug-sse (nil: Node's)
 	Threads   *threads.Service
@@ -258,6 +263,7 @@ type Server struct {
 	FeishuBrain   *feishubridge.Service           // the Feishu / Lark bot's FeishuBridge, unless ALMA_NODE_FEISHU=1
 	WeixinBrain   *weixinbridge.Service           // the WeChat bot's WeixinBridge, unless ALMA_NODE_WEIXIN=1
 	Raft          *raftbridge.Service             // the raft.build agent's RaftBridge (G284), unless ALMA_NODE_RAFT_BOT=1
+	PluginChats   *pluginchannels.Service         // chats that plugins carry in (#382)
 	Dingtalk      *dingtalk.Service               // the DingTalk robot (yetone/alma-releases#960): Go's alone
 	Crystal       *crystal.Service                // 结晶 routes and turn-end extractor (B21)
 	Briefs        *threadbriefs.Service           // the brief pipeline (B85)
@@ -294,10 +300,12 @@ type Server struct {
 	Questions     *userquestion.Dispatcher        // the AskUserQuestion cards; nil while Node holds them
 	Approvals     *toolapproval.Dispatcher        // the tool approval cards and grants; nil while Node holds them
 	Iab           *iabhost.Hub                    // the native app's in-app browser host (B66); nil while Node owns it
+	browser       *iabchrome.Browser              // the server's own browser (server_browser.go); nil: none
 	TeamWS        *teamws.Hub                     // /ws/team while Node is idle (G23)
 	termWS        *terminal.WS
 	herdrRem      *herdrremote.Service // /api/herdr-remote/ (its HTTP route is in the registry; the socket is matched below)
 	herdrSvc      *herdr.Service       // /api/herdr/ file routes, and /ws/herdr while Node is idle (G57)
+	Cards         *cards.Service       // shareable artifact cards (/api/cards/*)
 	herdrRT       *herdr.Runtime       // G136: herdr on Go (ALMA_GO_HERDR=1)
 	su            selfUpdateState      // G182: the self-updater in Go
 	swarms        *swarm.Service       // G158: swarms on Go (with herdr)
@@ -437,6 +445,8 @@ func New(cfg Config) *Server {
 	if s.Registry.Enabled(pip.Group) {                                                                               // G164: the PiP stack is Go's
 		cfg.Child.Env = append(cfg.Child.Env, pipGoKey+"=1")
 	}
+
+	cfg.Child.Env = serverBrowserChildEnv(cfg.Child.Env, serverBrowserOn(s.Registry, cfg.Child.Env))
 
 	// G24: the activity recorder is Go's on a lazy native launch.
 	s.recGo.on = recorderInGo(s.Registry, cfg.Child.Env)
@@ -690,8 +700,8 @@ func New(cfg Config) *Server {
 		s.TeamHost.ThreadEvent(frame) // G283: the members, while Node is idle
 		s.idleThreadHookEvent(frame)  // file-based thread.created/deleted while Node is idle
 	}
-	s.Threads.HiddenThread = s.lanes.Has       // after OnBroadcast: the orchestrator above hears a lane, no client does
-	s.Threads.LiveRooms = func() []string {    // a room's members think in their lanes: it has no turn of its own
+	s.Threads.HiddenThread = s.lanes.Has    // after OnBroadcast: the orchestrator above hears a lane, no client does
+	s.Threads.LiveRooms = func() []string { // a room's members think in their lanes: it has no turn of its own
 		if s.Bots == nil {
 			return nil
 		}
@@ -836,6 +846,8 @@ func New(cfg Config) *Server {
 			}
 			return s.Iab
 		}
+		// Where the Browser* tools go: that host, else the server's own browser.
+		tr.Browser = s.turnBrowser
 		// The Bun sandbox, once its routes made it (below), for the native run_script.
 		tr.Bun = func() turns.BunHost {
 			if s.Bun == nil {
@@ -877,7 +889,8 @@ func New(cfg Config) *Server {
 		// B102: ACP turns run their agents in Go when the acp group is on.
 		if r.Enabled(acphost.Group) {
 			s.ACP = acphost.New(acphost.Deps{Hooks: acpHooks{s}, Threads: s.Threads, DB: s.DB,
-				APIPort: strconv.Itoa(cfg.PublicPort), Stderr: os.Stderr, Questions: s.Questions, Approvals: s.Approvals, Secrets: s.acpSecrets})
+				APIPort: strconv.Itoa(cfg.PublicPort), Stderr: os.Stderr, Questions: s.Questions, Approvals: s.Approvals, Secrets: s.acpSecrets,
+				LiveTurn: tr.StreamingTurn})
 		}
 		tr.ACP = func() turns.ACPHost {
 			if s.ACP == nil {
@@ -973,6 +986,7 @@ func New(cfg Config) *Server {
 				}
 				return s.Personal.MainThreadID(ctx), true
 			},
+			TurnModel: s.chatTurnModel,
 			// G6b: whether a plugin or file-based hook may take part in a send's turn (G1's set).
 			PluginGate: func(ctx context.Context, model string) bool {
 				if s.hooksHasAny(turnHookNames...) {
@@ -987,6 +1001,11 @@ func New(cfg Config) *Server {
 					s.bgResume.markConsumed(id)
 				}
 				return ids
+			},
+			UserStopped: func(tid string) {
+				if s.legion != nil {
+					go s.legion.LeadStopped(lead.AlmaRef(tid))
+				}
 			}})
 	}
 	// B23: /api/chat/completions (text-only requests on custom / openai /
@@ -1016,6 +1035,16 @@ func New(cfg Config) *Server {
 	ths := &threadshttp.Service{DB: s.DB, ThreadSync: s.Bridge.ThreadSync, Node: s.Bridge.ThreadsRT, NodeLong: s.Bridge.ThreadsRTLong, Tasks: s.agentTasks,
 		DataDir: s.cfg.DataDir, PublicPort: s.cfg.PublicPort, Production: childEnvValue(s.cfg.Child.Env, "NODE_ENV") == "production",
 		ThreadBotAuthor: s.botAuthorForThread, SideChatCreated: s.sideChats.Add}
+	ths.SnapshotWidget = func(ctx context.Context, threadID, existingID, filePath, title, desc string, assets []string) (string, int, string, string, string, error) {
+		if s.Cards == nil {
+			return "", 0, "", "", "", errors.New("cards service unavailable")
+		}
+		rec, rewrittenHTML, err := s.Cards.SnapshotFromFile(ctx, threadID, "", existingID, filePath, title, desc, assets)
+		if err != nil {
+			return "", 0, "", "", "", err
+		}
+		return rec.ID, rec.Version, rec.Title, rec.Description, rewrittenHTML, nil
+	}
 	s.trash = ths
 	if threadshttp.WorktreeCleanupInGo() {
 		ths.RemoveWorktree = workspaces.RemoveWorktree // G336
@@ -1117,6 +1146,7 @@ func New(cfg Config) *Server {
 		ths.Goals = &threadshttp.Goals{Gen: &toolgen.Service{DB: s.DB, Net: &providers.Streamer{DB: s.DB, ResolveSystemProxy: s.systemProxy}}, NodeLong: s.Bridge.ThreadsRTLong}
 		if s.Threads != nil {
 			ths.Goals.StartTurn = s.Threads.StartTurn // go-bridge(goal-continue)
+			ths.Goals.TurnModel = s.chatTurnModel
 		}
 		s.goals = ths
 	}
@@ -1462,6 +1492,8 @@ func New(cfg Config) *Server {
 	(&promptapps.Service{DB: s.DB}).Register(r)
 	s.toolGroupSummaries = s.newToolGroupSummaryService()
 	s.toolGroupSummaries.Register(r)
+	s.smartAlma = s.newAlmaSmartClassify()
+	s.smartAlma.Register(r, smartclassify.Group, "/api/smart-categories")
 	toolmodel.Register(r, s.DB)
 	analysisGen := &toolgen.Service{DB: s.DB, Net: &providers.Streamer{DB: s.DB, ResolveSystemProxy: s.systemProxy}}
 	analysisRelay := func() (bool, bool) {
@@ -1775,6 +1807,26 @@ func New(cfg Config) *Server {
 	gallery.Register(r, s.DB)
 	gallery.RegisterCache(r, s.cfg.DataDir) // B32
 	genui.Register(r)                       // B32
+	s.Cards = &cards.Service{
+		DataDir:     s.cfg.DataDir,
+		PublicPort:  s.cfg.PublicPort,
+		ShareConfig: s.cardsShareConfig,
+		ReadConfig:  s.cardsReadConfig,
+		SaveConfig:  s.cardsSaveConfig,
+		VerifyHerdrSent: func(ctx context.Context, pane, rawPath string) (string, error) {
+			if s.herdrSvc == nil {
+				return "", errors.New("herdr service unavailable")
+			}
+			return s.herdrSvc.VerifySentFile(ctx, pane, rawPath)
+		},
+		Broadcast: func(ctx context.Context, typ string, data any) error {
+			if s.Threads == nil {
+				return nil
+			}
+			return s.Threads.Broadcast(ctx, typ, json.RawMessage(jsonx.Marshal(data)), nil)
+		},
+	}
+	s.Cards.Register(r)
 	// B36: the Responses / Anthropic proxy routes over Chat Completions
 	// (G271: the Anthropic route prepares in Go; Node's prepare keeps the
 	// rest and hands it back).
@@ -1829,7 +1881,7 @@ func New(cfg Config) *Server {
 			return true
 		}
 	}
-	ths.IdleGauge = s.idleGauge           // G23: g23_gauge.go
+	ths.IdleGauge = s.idleGauge // G23: g23_gauge.go
 	if s.ACP != nil {
 		ths.ACPLiveContext = s.ACP.LiveContextUsage
 	}
@@ -1879,7 +1931,7 @@ func New(cfg Config) *Server {
 			s.Dingtalk.SettingsWritten(previous, current)
 		}
 	}
-	(&chatsend.Service{DB: s.DB, Send: s.Bridge.ChatSend, NodeUp: func() bool { return s.Child.Addr() != "" }, Weixin: s.chatSendWeixin, Feishu: s.chatSendFeishu, Discord: s.chatSendDiscord, Telegram: s.chatSendTelegram, Dingtalk: s.Dingtalk.ChatSend}).Register(r) // B93
+	(&chatsend.Service{DB: s.DB, Send: s.Bridge.ChatSend, NodeUp: func() bool { return s.Child.Addr() != "" }, Weixin: s.chatSendWeixin, Feishu: s.chatSendFeishu, Discord: s.chatSendDiscord, Telegram: s.chatSendTelegram, Dingtalk: s.Dingtalk.ChatSend, Plugin: s.pluginChatPush}).Register(r) // B93
 	// G23: an idle lazy Node holds no send_voice callback (it runs no turn), so
 	// its op would answer {}; kill switch ALMA_NODE_GEN_LAZY_VOICESEND=1.
 	(&voicesend.Service{DB: s.DB, Pending: s.pendingSendVoice, NodeUp: func() bool { return s.Child.Addr() != "" || s.idleFor("VOICESEND") }}).Register(r) // B97
@@ -1986,6 +2038,11 @@ func New(cfg Config) *Server {
 			if s.Approvals != nil && !toolapproval.AutoApproveOn(previous) && toolapproval.AutoApproveOn(current) {
 				s.Approvals.ApproveWaiting()
 			}
+			// The default permission mode counts in every chat without one of
+			// its own (toolapproval's mode.go).
+			if s.Approvals != nil && toolapproval.DefaultModeOf(previous) != toolapproval.DefaultModeOf(current) {
+				s.Approvals.DefaultModeSet()
+			}
 		}
 	}
 	if s.Providers != nil {
@@ -2088,6 +2145,7 @@ func New(cfg Config) *Server {
 			}
 		}
 	}
+	s.PluginChats = s.newPluginChannels()
 	// G284: the raft.build agent (RaftBridge) is Go's; Node makes none.
 	if raftOwned(r) {
 		home, _ := os.UserHomeDir()
@@ -2222,7 +2280,13 @@ func New(cfg Config) *Server {
 	s.Webhooks.Register(r)
 	(&vitals.Service{}).Register(r)
 	if r.Enabled(iabhost.Group) {
+		s.browser = s.newServerBrowser(cfg.DataDir)
+		var local iabhost.LocalBrowser
+		if s.browser != nil {
+			local = s.browser
+		}
 		s.Iab = iabhost.New(iabhost.Config{
+			Local:    local,
 			DB:       s.DB,
 			Settings: s.Settings.Stored,
 			Client:   func() *http.Client { return providers.GlobalClient(s.DB) },
@@ -2371,6 +2435,9 @@ func New(cfg Config) *Server {
 				ops.Weixin = s.WeixinBrain.CronSend
 			}
 			ops.Dingtalk = s.Dingtalk.CronSend // #960: Go's alone
+			ops.Plugin = func(ctx context.Context, channel, chat, text string) error {
+				return s.pluginChatPush(ctx, channel, chat, text, nil)
+			}
 			ops.Feishu = s.cronSendFeishu
 			if ths.Reindex != nil && s.Threads != nil {
 				// G10b: a routine's reply is written, indexed and broadcast here.
@@ -2378,8 +2445,10 @@ func New(cfg Config) *Server {
 					push := func(ctx context.Context, typ string, data any) error {
 						return s.Threads.Broadcast(ctx, typ, json.RawMessage(jsonx.Marshal(data)), nil)
 					}
-					notify := func(_ context.Context, threadID, messageID string) error {
-						s.replyNotify(threadID, messageID, "")
+					notify := func(ctx context.Context, threadID, messageID string) error {
+						if !cronops.Silent(ctx) {
+							s.replyNotify(threadID, messageID, "")
+						}
 						return nil
 					}
 					return ths.CronPost(ctx, threadID, text, meta, replyTo, cards, push, notify)
@@ -2425,7 +2494,12 @@ func New(cfg Config) *Server {
 	memRebuild.State = memReady.State
 	s.memories = &memories.Service{
 		DB: s.DB, Ready: memReady.Ready,
-		Embed:   embeddings.MemoryEmbedder(s.DB, s.Bridge.MemoryEmbed, s.localEmbed.Embed),
+		Embed: embeddings.MemoryEmbedder(s.DB, s.Bridge.MemoryEmbed, s.localEmbed.Embed),
+		Warm: func(ctx context.Context) {
+			if p, err := embeddings.Resolve(ctx, s.DB()); err == nil && p != nil && p.Type == "local" {
+				s.localEmbed.Warm(p.Model)
+			}
+		},
 		Rewrite: memories.QueryRewriter(s.DB, memGen),
 		Sleep:   s.MemSleep,
 		Rebuild: memRebuild,
@@ -2466,7 +2540,7 @@ func New(cfg Config) *Server {
 					}
 					out := make([]memories.TurnMessage, len(eff))
 					for i, m := range eff {
-						out[i] = memories.TurnMessage{Role: m.Role, ID: m.ID, Parts: m.Parts, Summary: m.Summary, SentAt: m.SentAt, Zone: m.Zone}
+						out[i] = memories.TurnMessage{Role: m.Role, ID: m.ID, Parts: m.Parts, Summary: m.Summary, SentAt: m.SentAt, Zone: m.Zone, Others: m.Others}
 					}
 					return out, nil
 				},
@@ -3035,6 +3109,7 @@ func (s *Server) stopServices(budget time.Duration) {
 	stop("recorder", s.recorderClose)     // G24: the recorder's last writes land before the database closes
 	stop("pip", s.pipClose)               // G164: the PiP pump and its daemon client
 	stop("self-update", s.selfUpdateStop) // G182
+	stop("browser", s.serverBrowserClose) // the server's own browser writes its cookies and goes
 	if s.ACP != nil {
 		stop("acp", s.ACP.CleanupAll) // cleanupAllSessions: no agent outlives the app
 	}
@@ -3107,6 +3182,9 @@ func (s *Server) stopServices(budget time.Duration) {
 	}
 	if s.WeixinBrain != nil {
 		stop("weixin", s.WeixinBrain.Close)
+	}
+	if s.PluginChats != nil {
+		stop("plugin-channels", s.PluginChats.Close)
 	}
 	if s.Raft != nil {
 		stop("raft", s.Raft.Close)
@@ -3488,6 +3566,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.Personal.ServeNode(w, r)
+		return
+	}
+	if s.PluginChats != nil && r.Method == http.MethodPost && r.URL.Path == pluginchannels.Path && s.fromNode(r) {
+		s.openDB()
+		s.PluginChats.ServeNode(w, r)
 		return
 	}
 	if s.WeixinBrain != nil && s.Registry.Enabled(weixin.Group) && r.Method == http.MethodPost && r.URL.Path == weixinbridge.Path && s.fromNode(r) {

@@ -59,6 +59,10 @@ struct AgentPaneView: View {
     @State private var dockTab: AgentDockSheet.Tab = .files
     /// A passage picked in Files, on its way to the chat's composer.
     @State private var fileQuote: AgentFileQuote?
+    /// The side chat over this session (SideChatPage), and what one brought
+    /// back, on its way to the chat's composer.
+    @State private var sideDoor = SideChatDoor()
+    @State private var sideBack: AgentQuote?
     /// Bumped to open the chat's find bar.
     @State private var findRequest = 0
     @State private var merging: PRTarget?
@@ -169,7 +173,7 @@ struct AgentPaneView: View {
             Group {
                 switch current {
                 case .chat:
-                    AgentChatView(agents: agents, pane: pane, lead: lead, rail: rail, findRequest: findRequest, fileQuote: $fileQuote) { withAnimation(Motion.snappy) { mode = .screen } }
+                    AgentChatView(agents: agents, pane: pane, lead: lead, rail: rail, findRequest: findRequest, fileQuote: $fileQuote, sideBack: $sideBack) { withAnimation(Motion.snappy) { mode = .screen } }
                         .id(pane.id).transition(.opacity)
                         // A tapped link opens in the phone's browser; the
                         // message's long-press menu can open it on the
@@ -238,6 +242,11 @@ struct AgentPaneView: View {
             }
             .headerInPage(headerInPage) { paneHeader(agents, pane, current) }
             .environment(lightbox)
+            .sideChats(sideDoor, offered: offersSide(pane)) { askSide(pane, quote: $0, question: $1) }
+            // Asked ahead, so a side chat opens without a wait.
+            .task(id: agents.connected) {
+                if let computer, agents.connected, offersSide(pane) { await app.askRunsSideChats(computer) }
+            }
             .simulatorLauncher(pickerShown: $simulatorsShown, device: $simulator)
             #if DEBUG
             .task {
@@ -488,6 +497,9 @@ extension AgentPaneView {
             items += PRMenuItems.rows(target, agents: agents, merge: { merging = target }, open: { _ = ThreadLink.open($0) })
         }
         let lead = leadMode
+        if offersSide(pane) {
+            group(nil, [AttachMenuItem(title: String(localized: "Side Chat"), image: "plus.bubble", disabled: !agents.connected) { sideDoor.open() }])
+        }
         group(nil, [
             AttachMenuItem(title: String(localized: "lead.handoff.menu", defaultValue: "Hand Off…"), image: "arrowshape.turn.up.right",
                            disabled: !agents.connected) { handOffShown = true },
@@ -495,6 +507,18 @@ extension AgentPaneView {
                            disabled: !agents.connected, checked: lead.wrappedValue) { lead.wrappedValue.toggle() },
         ])
         return items
+    }
+
+    private func offersSide(_ pane: HerdrPane) -> Bool { pane.takesSideChat && app.settings.shows(.sideChat) }
+
+    /// A side chat about the session here; what it brings back is quoted in
+    /// the chat's composer, as a passage of a file is.
+    private func askSide(_ pane: HerdrPane, quote: ReplyTo?, question: String?) -> SideChatAsk? {
+        app.sideAsk(pane, on: computer, title: name(of: pane), quote: quote, question: question) { text, lastId in
+            withAnimation(Motion.snappy) { mode = .chat }
+            sideBack = AgentQuote(cite: Cite(messageId: lastId ?? "", threadId: SideAgent.prefix + pane.id, text: String(text.prefix(Cite.textMax)), prefix: "", suffix: ""),
+                                  text: text)
+        }
     }
 
     /// Lead mode (docs/lead.md, herdr chats): the agent is told, and its
@@ -1437,16 +1461,20 @@ private struct AgentChatView: View {
     /// A passage picked in the pane's Files (AgentFileQuote): a quote goes
     /// over the composer, a reference beside its files.
     @Binding var fileQuote: AgentFileQuote?
+    /// What a side chat brought back, for the composer to quote.
+    @Binding var sideBack: AgentQuote?
+    @Environment(\.sideChatDoor) private var sideChatDoor
     /// Flips the page to the pane's screen.
     let showScreen: () -> Void
 
-    init(agents: AgentsModel, pane: HerdrPane, lead: LeadModel, rail: Bool = false, findRequest: Int = 0, fileQuote: Binding<AgentFileQuote?> = .constant(nil), showScreen: @escaping () -> Void) {
+    init(agents: AgentsModel, pane: HerdrPane, lead: LeadModel, rail: Bool = false, findRequest: Int = 0, fileQuote: Binding<AgentFileQuote?> = .constant(nil), sideBack: Binding<AgentQuote?> = .constant(nil), showScreen: @escaping () -> Void) {
         self.agents = agents
         self.pane = pane
         self.lead = lead
         self.rail = rail
         self.findRequest = findRequest
         self._fileQuote = fileQuote
+        self._sideBack = sideBack
         self.showScreen = showScreen
         _model = State(initialValue: agents.chatModel(for: pane.id))
         #if DEBUG
@@ -1673,7 +1701,7 @@ private struct AgentChatView: View {
                             { [agents, pane] in
                                 do { try await agents.sendKeys(pane, keys) } catch { Haptics.notify(.error) }
                             }
-                        })
+                        }, edit: queueEdit)
                         // With motion reduced the chip stands in for the
                         // bubble, and the bubble for the chip, at once.
                         .transition(reduceMotion ? .identity : .floatUp)
@@ -1887,6 +1915,12 @@ private struct AgentChatView: View {
             composerFocus += 1
             fileQuote = nil
         }
+        .onChange(of: sideBack, initial: true) {
+            guard let q = sideBack else { return }
+            withAnimation(Motion.snappy) { HerdrQuote.add(q, to: &quotes) }
+            composerFocus += 1
+            sideBack = nil
+        }
         .onChange(of: findKey) { old, new in refind(queryChanged: old.query != new.query || old.open != new.open) }
         .task(id: app.connectionGeneration) {
             let backend = agents.backend
@@ -1912,21 +1946,7 @@ private struct AgentChatView: View {
         }
         .sheet(item: $rewinding) { request in
             if let backend = Optional(agents.backend) {
-                AgentRewindSheet(backend: backend, paneID: pane.id, messageID: request.messageID) { mode, done, messageID in
-                    // Claude Code's way: the message is back, to send again or
-                    // change; a quote it opened with back over the composer,
-                    // as it was sent.
-                    var text = mode == .code ? nil : done.text
-                    if let said = text, let split = HerdrQuote.splitAll(said),
-                       let at = model.items.firstIndex(where: { $0.id == messageID }) {
-                        quotes = HerdrQuote.agentQuotes(split.quotes, in: model.items[..<at], paneID: pane.id)
-                        text = split.rest
-                    }
-                    rewound = RewoundPrompt(text: text, notice: HerdrRewind.notice(mode, files: done.files))
-                    // The chat goes on in a cut session; the stream says so,
-                    // and the chat starts over from it.
-                    if mode != .code { model.nudge() }
-                }
+                AgentRewindSheet(backend: backend, paneID: pane.id, messageID: request.messageID, onDone: didRewind)
             }
         }
         .task(id: pane.agentStatus) { await readSuggestion() }
@@ -2032,6 +2052,53 @@ private struct AgentChatView: View {
         }
         withAnimation(Motion.snappy) { editing = HerdrEdit(messageID: messageID, text: text, quotes: quoted) }
         composerFocus += 1
+    }
+
+    /// Claude Code's way: the message is back, to send again or change; a
+    /// quote it opened with back over the composer, as it was sent.
+    private func didRewind(_ mode: HerdrRewind.Mode, _ done: HerdrRewind.Done, from messageID: String) {
+        var text = mode == .code ? nil : done.text
+        if let said = text, let split = HerdrQuote.splitAll(said),
+           let at = model.items.firstIndex(where: { $0.id == messageID }) {
+            quotes = HerdrQuote.agentQuotes(split.quotes, in: model.items[..<at], paneID: pane.id)
+            text = split.rest
+        }
+        rewound = RewoundPrompt(text: text, notice: HerdrRewind.notice(mode, files: done.files))
+        // The chat goes on in a cut session; the stream says so, and the chat
+        // starts over from it.
+        if mode != .code { model.nudge() }
+    }
+
+    /// Not with a message of the chat open to edit: the field is that one's.
+    private var queueEdit: (() async -> Void)? {
+        guard editing == nil, HerdrQueue.canEdit(model.queued) else { return nil }
+        return { await editQueued() }
+    }
+
+    /// Edit on the queue: what waits comes back out of the agent and into the
+    /// field, ahead of what is there, its quotes and files with it.
+    private func editQueued() async {
+        // One just sent is still on its way there, and comes back as well.
+        for _ in 0..<30 where !model.asChip.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
+        model.takeBack()
+        do {
+            let back = try await HerdrQueue.take(agents.backend, pane: pane.id)
+            var text = AgentQueuedStack.display(back.text)
+            var quoted: [AgentQuote] = []
+            if let split = HerdrQuote.splitAll(text) {
+                quoted = HerdrQuote.agentQuotes(split.quotes, in: model.items[...], paneID: pane.id)
+                text = split.rest
+            }
+            Haptics.impact(.light)
+            model.tookBack(true)
+            AgentUnsent.giveBack(.init(text: text, attachments: back.files.map(AgentComposer.Attachment.init(sent:)), quotes: quoted, focuses: true),
+                                 to: pane.id, mac: computer ?? MacScope.current)
+        } catch {
+            model.tookBack(false)
+            let taken = (error as? HerdrQueue.Failure)?.taken == true
+            Haptics.notify(taken ? .warning : .error)
+            resendFailure = ResendFailure(message: error.localizedDescription, quiet: taken)
+        }
     }
 
     /// Words the agent didn't take, into this chat's field, open or not.
@@ -2525,7 +2592,8 @@ private struct AgentChatView: View {
             branching: branching,
             jumper: actions.jumper,
             openSubagent: actions.onOpenSubagent,
-            sendPrompt: actions.onSendPrompt
+            sendPrompt: actions.onSendPrompt,
+            sideChatDoor: sideChatDoor
         )
         let page = ZStack(alignment: .bottom) {
             AgentChatList(
@@ -3536,7 +3604,7 @@ extension EnvironmentValues {
 
 /// The prompt card's parts that scroll past the room: 1, what it is
 /// about, gives way first; 2, the choices, after it.
-private struct PromptCardScrolls: LayoutValueKey {
+struct PromptCardScrolls: LayoutValueKey {
     static let defaultValue = 0
 }
 
@@ -3547,9 +3615,11 @@ private struct PromptCardScrolls: LayoutValueKey {
 /// under 132pt). A question with more choices than fit grew past the top
 /// of the screen, its first choices out of reach (Discord: Sam). One
 /// pass, nothing measured after the fact.
-private struct PromptCardLayout: Layout {
+struct PromptCardLayout: Layout {
     var spacing: CGFloat
     var room: CGFloat?
+    /// The choices' least height.
+    var least: CGFloat = 132
 
     private func heights(_ width: CGFloat?, _ subviews: Subviews) -> [CGFloat] {
         let ideal = subviews.map { $0.sizeThatFits(ProposedViewSize(width: width, height: nil)).height }
@@ -3565,7 +3635,7 @@ private struct PromptCardLayout: Layout {
             out[i] = min(ideal[i], max(min(ideal[i], 120), left - (choices.map { ideal[$0] } ?? 0)))
         }
         if let i = choices {
-            out[i] = min(ideal[i], max(min(ideal[i], 132), left - (about.map { out[$0] } ?? 0)))
+            out[i] = min(ideal[i], max(min(ideal[i], least), left - (about.map { out[$0] } ?? 0)))
         }
         return out
     }
@@ -3873,7 +3943,7 @@ private struct AgentPromptBanner: View {
                                             .contentTransition(.symbolEffect(.replace))
                                     }
                                     if editing == option.number {
-                                        TextField(option.label.hasPrefix("Type something") ? String(localized: "Type something") : option.label, text: $draft)
+                                        TextField(option.hasNoWordsYet ? String(localized: "Type something") : option.label, text: $draft)
                                             .focused($draftFocused)
                                             .submitLabel(prompt.submit == nil ? .send : .done)
                                             .onSubmit { type(draft, at: index, in: prompt) }
@@ -4067,7 +4137,7 @@ private struct AgentPromptBanner: View {
         if seen.isFreeText(index) {
             withAnimation(Motion.snappy) {
                 // What was written before the keyboard went comes back.
-                if draftFor != option.number { draft = option.label.hasPrefix("Type something") ? "" : option.label }
+                if draftFor != option.number { draft = option.hasNoWordsYet ? "" : option.label }
                 draftFor = option.number
                 editing = option.number
             }
@@ -4275,8 +4345,22 @@ private struct AgentPromptBanner: View {
         withAnimation(Motion.snappy) { editing = nil }
     }
 
+    /// Opens agy's write-in field and waits for it: words typed at the
+    /// closed row are dropped, and a digit in them picks another row.
+    private func openWriteIn(_ i: Int, in now: PendingPrompt) async -> Bool {
+        let option = now.options[i]
+        if option.writeInIsOpen { return true }
+        do { try await press(option.number, row: now.row(ofOption: i), in: now) } catch { return false }
+        for _ in 0 ..< 12 {
+            try? await Task.sleep(for: .milliseconds(150))
+            if let text = try? await read(), ANSIText.strip(text).contains(PendingPrompt.writeInOpen) { return true }
+        }
+        return false
+    }
+
     /// The user's own words on the "Type something" row: Claude Code ticks
     /// the row as text lands on it, and a single choice goes with Enter.
+    /// agy's row opens a field first, and Enter sends it in every question.
     private func type(_ text: String, at index: Int, in seen: PendingPrompt) {
         let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
         withAnimation(Motion.snappy) { editing = nil }
@@ -4285,8 +4369,27 @@ private struct AgentPromptBanner: View {
         Task {
             guard let now = await confirm(seen) else { return }
             let i = Self.index(index, of: seen, in: now)
-            let old = now.options[i].label
-            let erase = old.hasPrefix("Type something") ? 0 : old.count
+            let option = now.options[i]
+            if option.isWriteIn {
+                guard await openWriteIn(i, in: now) else {
+                    withAnimation(Motion.snappy) {
+                        failure = String(localized: "The write-in field didn't open")
+                        // Another tap on the row brings the words back.
+                        draft = words
+                        draftFor = seen.options[index].number
+                    }
+                    Haptics.notify(.error)
+                    await reread()
+                    return
+                }
+                try? await agents.sendText(pane, words)
+                withAnimation(Motion.bouncy) { chosen = option.number }
+                try? await agents.sendKeys(pane, ["enter"])
+                try? await Task.sleep(for: .milliseconds(300))
+                await reread()
+                return
+            }
+            let erase = option.hasNoWordsYet ? 0 : option.label.count
             if let steps = now.steps(to: now.row(ofOption: i)) {
                 try? await agents.sendKeys(pane, Self.move(steps) + Array(repeating: "backspace", count: erase))
             } else if now.fromCall {
@@ -4577,6 +4680,9 @@ struct AgentComposer: View, Equatable {
 
     /// Carries an image annotated in the viewer to this field.
     @Environment(Lightbox.self) private var lightbox: Lightbox?
+    @Environment(\.sideChatDoor) private var sideChatDoor
+    /// For the pictures of a message taken back; a test has none.
+    @Environment(AppModel.self) private var app: AppModel?
 
     @State private var text = ""
     @State private var draftFocus = 0
@@ -4648,6 +4754,9 @@ struct AgentComposer: View, Equatable {
         var name: String?
         var path: String?
         var isVideo = false
+        /// A picture back from a message sent before (AgentQueueEdit.swift):
+        /// only its path is known here, and the tile gets it.
+        var fetches = false
     }
 
     /// What follows a leading "/" while the command name is being typed.
@@ -4734,7 +4843,8 @@ struct AgentComposer: View, Equatable {
                     .transition(.floatUp)
             }
             ForEach(quotes.wrappedValue) { q in
-                ReplyStrip(title: Text("Replying to \(pane.agent?.capitalized ?? String(localized: "the agent"))"), cite: q.cite) {
+                ReplyStrip(title: q.cite.threadId.hasPrefix(SideAgent.prefix) ? Text("Side Chat")
+                           : Text("Replying to \(pane.agent?.capitalized ?? String(localized: "the agent"))"), cite: q.cite) {
                     Haptics.selection()
                     withAnimation(Motion.snappy) { quotes.wrappedValue.removeAll { $0.id == q.id } }
                 }
@@ -4747,7 +4857,7 @@ struct AgentComposer: View, Equatable {
                 chipRow.transition(.floatUp)
             }
             if let slash = slashQuery {
-                SlashCommandList(commands: AgentCommand.matching(slash, in: AgentCommand.withRewind(commands ?? AgentCommand.builtIn(pane.agent), rewindable)),
+                SlashCommandList(commands: AgentCommand.matching(slash, in: AgentCommand.withSide(AgentCommand.withRewind(commands ?? AgentCommand.builtIn(pane.agent), rewindable), sideChatDoor != nil)),
                                  prompts: PromptInfo.matching(slash, in: prompts ?? []), pickPrompt: pickPrompt) { command in
                     Haptics.selection()
                     if rewindable, command.name == AgentCommand.rewind.name {
@@ -5018,8 +5128,8 @@ struct AgentComposer: View, Equatable {
         }
         .onChange(of: resendFailure) { _, failure in
             guard let failure else { return }
-            notice = nil
-            error = failure.message
+            notice = failure.quiet ? failure.message : nil
+            error = failure.quiet ? nil : failure.message
         }
         .onChange(of: rewound) { _, done in
             guard let done else { return }
@@ -5109,7 +5219,7 @@ struct AgentComposer: View, Equatable {
     /// Switch thinking effort mid-chat (`pi`: `/thinking`, `codex`: `/model --reasoning=`, others: `/effort`).
     private func switchEffort(_ level: String?) {
         let agent = pane.agent ?? "claude"
-        let cur = chat?.settings.current ?? launch?.current?.model
+        let cur = AgentPickerState.listedName(chat?.settings.current ?? launch?.current?.model, in: launch)
         guard let cmd = AgentPickerState.effortCommand(agent: agent, level: level, currentModel: cur) else { return }
         pick(cmd) { $0.assume(level: level, agent: agent) }
     }
@@ -5252,10 +5362,11 @@ struct AgentComposer: View, Equatable {
                 .frame(width: 64, height: 64)
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay { if a.isVideo && a.path != nil { VideoBadge() } }
-        } else if a.isVideo {
+        } else if a.isVideo || a.fetches {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(Theme.Text.primary.opacity(0.06))
                 .frame(width: 64, height: 64)
+                .task { if a.fetches { await fetchPicture(a) } }
         } else {
             VStack(spacing: 4) {
                 Image(systemName: "doc").font(.title3).foregroundStyle(Theme.Text.secondary)
@@ -5270,6 +5381,20 @@ struct AgentComposer: View, Equatable {
             .frame(width: 88, height: 64)
             .background(Theme.Text.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
+    }
+
+    /// Without the picture the tile has the file's name.
+    private func fetchPicture(_ a: Attachment) async {
+        guard let path = a.path else { return }
+        let picture = await ImageCache.shared.image(for: HerdrMedia.url(for: path), api: app?.api(on: computer))
+        guard !Task.isCancelled else { return }
+        func got(_ list: inout [Attachment]) {
+            guard let i = list.firstIndex(where: { $0.id == a.id }) else { return }
+            list[i].thumbnail = picture
+            list[i].fetches = false
+        }
+        withAnimation(.easeOut(duration: 0.15)) { got(&attachments) }
+        AgentComposerDrafts.patch(pane.id, mac: mac, got)
     }
 
     private func upload(_ thumbnail: UIImage?, _ body: Data, _ mime: String, name: String? = nil) async {
@@ -5403,6 +5528,10 @@ struct AgentComposer: View, Equatable {
             calls.rewind()
             return
         }
+        if attachments.isEmpty, let sideChatDoor, let question = SideChat.command(text, names: ["/side"]) {
+            startSideChat(question, at: sideChatDoor)
+            return
+        }
         if attachments.isEmpty, quotes.wrappedValue.isEmpty, modelPicker?.showsModel == true,
            AgentPickerState.opensPicker(text, agent: pane.agent) {
             // Alma's own list, not the picker on the agent's terminal.
@@ -5422,6 +5551,28 @@ struct AgentComposer: View, Equatable {
         }
         withAnimation(Motion.snappy) { quotes.wrappedValue = [] }
         send(HerdrQuote.compose(qs.map(\.text), message: message), quoted: qs)
+    }
+
+    /// "/side": what follows is asked beside the session, with the passages
+    /// quoted here. The agent hears nothing of it. Only this name: Claude
+    /// Code and omp have a /btw of their own.
+    private func startSideChat(_ question: String, at door: SideChatDoor) {
+        let typed = text, quoted = quotes.wrappedValue
+        TextComposition.endComposition()
+        ComposerHistory.herdr.add(typed, box: pane.id)
+        error = nil
+        notice = nil
+        withAnimation(Motion.snappy) { quotes.wrappedValue = [] }
+        text = ""
+        justSent = SentEcho(text: typed.trimmingCharacters(in: .whitespacesAndNewlines), at: Date())
+        TextComposition.clearLeftover(typed) { [text = $text] in text.wrappedValue.isEmpty }
+        AgentComposerDrafts.save(pane.id, text: "", attachments: [], mac: mac)
+        AgentComposerDrafts.flush()
+        if quoted.count > 1, !question.isEmpty {
+            door.open(question: HerdrQuote.compose(quoted.map(\.text), message: question))
+        } else {
+            door.open(quote: ReplyTo(quoted, paneID: pane.id), question: question)
+        }
     }
 
     /// The message as changed, sent in the original's place (the pane
@@ -5534,6 +5685,9 @@ struct AgentComposer: View, Equatable {
             let blank = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             rows.append(AttachMenuItem(title: String(localized: "Schedule a Send…"), image: "clock",
                                        disabled: offline || editing.wrappedValue != nil || blank) { scheduling = true })
+        }
+        if let sideChatDoor {
+            rows.append(AttachMenuItem(title: String(localized: "Side Chat"), image: "plus.bubble", disabled: offline) { sideChatDoor.open() })
         }
         if canCompact {
             rows.append(AttachMenuItem(title: String(localized: "Compact context"), image: "rectangle.compress.vertical") { pick("/compact") })

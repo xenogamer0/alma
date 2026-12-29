@@ -127,7 +127,8 @@ type Service struct {
 	OnRoomSend func(msg []byte) bool
 	// Analyses runs a Go turn's pre-turn analyses (R7b1, analyses.go);
 	// nil = each is a fallback, Node runs it.
-	Analyses *TurnAnalyses
+	Analyses  *TurnAnalyses
+	pickRests pickRests // slow tool and skill picks (pickrest.go)
 	// Tools answers a Go turn's turn_tools (R7b2, turntools.go); nil =
 	// a fallback, Node resolves them.
 	Tools TurnToolsFunc
@@ -411,7 +412,7 @@ var errOpenTimeout = errors.New("threads: Node did not take the client")
 // which does the same for the runs Node holds (Discord: 周一凡). A cron's
 // stop of its own generation leaves them.
 func (s *Service) stopSubagentsOf(msg []byte) {
-	if s.ctl == nil || s.ctl.StopSubagents == nil {
+	if s.ctl == nil || (s.ctl.StopSubagents == nil && s.ctl.UserStopped == nil) || !bytes.Contains(msg, stopGeneration) {
 		return
 	}
 	var f localFrame
@@ -422,10 +423,17 @@ func (s *Service) stopSubagentsOf(msg []byte) {
 	if !ok || tid == "" {
 		return
 	}
-	if ids := s.ctl.StopSubagents(tid); len(ids) > 0 {
-		log.Printf("[threads] thread %s: stop ended subagents %v", tid, ids)
+	if s.ctl.StopSubagents != nil {
+		if ids := s.ctl.StopSubagents(tid); len(ids) > 0 {
+			log.Printf("[threads] thread %s: stop ended subagents %v", tid, ids)
+		}
+	}
+	if s.ctl.UserStopped != nil && !jsonx.Truthy(f.Data.GoesOn) {
+		s.ctl.UserStopped(tid)
 	}
 }
+
+var stopGeneration = []byte("stop_generation")
 
 func (s *Service) onMessage(c *wshub.Client, msg []byte) {
 	s.mu.Lock()

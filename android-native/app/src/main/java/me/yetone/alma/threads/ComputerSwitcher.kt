@@ -47,7 +47,7 @@ internal fun computerMenuItems(app: AppModel, agents: Boolean = false, add: () -
             if (app.agentComputers.size > 1 && app.agentComputers.any { it.first == p.id }) app.agentsComputer = p.id
             if (p.id != app.pairing?.id) app.switchTo(p.id)
         }
-    } + allComputersItem(app, listed && shown.isEmpty()) + MenuItem.Divider + MenuItem("Add a Device", "plus") { add() }
+    } + allComputersItem(app, listed && shown.isEmpty()) + MenuItem.Divider + MenuItem("Add a device", "plus") { add() }
 }
 
 /** Chats are each computer's own, but herdr lists every computer's agents
@@ -87,10 +87,12 @@ fun ComputerTitle(app: AppModel, title: String, device: Boolean = false, agents:
 }
 
 /** A sidebar's bar has no room for a title: the computer gets a row of its
- *  own above the list, only once there is more than one to pick from. */
+ *  own above the list. With one computer too, since the dot after the name is
+ *  the only place the page tells whether the phone reaches it (Discord:
+ *  CHENTUOYAN), and iOS's sidebar names it as well. */
 @Composable
 fun ComputerRow(app: AppModel, modifier: Modifier = Modifier) {
-    if (app.pairings.size < 2) return
+    if (app.pairing == null) return
     var open by remember { mutableStateOf(false) }
     var adding by remember { mutableStateOf(false) }
     Box(modifier) {

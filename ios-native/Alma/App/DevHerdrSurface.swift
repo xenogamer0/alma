@@ -6,6 +6,8 @@ import SwiftUI
 /// ALMA_DEV_HERDR_LINK=reconnecting: the Mac doesn't answer, the list is
 /// last time's. ALMA_DEV_HERDR_OPEN=<pane>: opens that agent's page.
 /// ALMA_DEV_HERDR_LATER=<tab>: that chat is put off until tomorrow 9:00.
+/// ALMA_DEV_HERDR_DONE=<tab>[,…]: those chats are marked Done, the first one
+/// last; =none: the Mac is too old to keep any (404).
 /// ALMA_DEV_HERDR_SEARCH=<query>: the list opens with that search typed.
 /// ALMA_DEV_HERDR_NEWWS=1|browse|folders: New Workspace opens (walking the
 /// folders, or with More Folders open).
@@ -45,7 +47,7 @@ import SwiftUI
 /// a reply follows 2.5s later and the pane is done. =queue: the agent works
 /// on, and what is sent meanwhile waits in its queue; it takes one in every
 /// few seconds, and has it in the transcript a moment before the queue
-/// lets it go. ALMA_DEV_HERDR_ECHO_NEW=1: nothing was said before.
+/// lets it go; Edit takes back all that waits. ALMA_DEV_HERDR_ECHO_NEW=1: nothing was said before.
 /// ALMA_DEV_HERDR_ECHO_FAIL=<seconds>[:<word>]: a send is refused after that
 /// long, or only one with the word in it.
 /// With ALMA_DEV_HERDR_NEWTAB, the new chat's first message starts the agent
@@ -100,6 +102,8 @@ struct DevHerdrSurface: View {
             UserDefaults.standard.removeObject(forKey: MacScope.active("agents.workspace"))
             // …and on every computer.
             UserDefaults.standard.removeObject(forKey: "agents.computer")
+            // …with Done folded, as on a new phone.
+            UserDefaults.standard.removeObject(forKey: "agents.doneFolded")
             let env = ProcessInfo.processInfo.environment
             // ALMA_DEV_SCREEN_TEXT=reset: a pane's screen at the default text
             // size and layout; =fit|original|reflow: at that layout.
@@ -113,6 +117,11 @@ struct DevHerdrSurface: View {
             }
             let backend = FakeHerdrBackend(reachable: env["ALMA_DEV_HERDR_LINK"] != "reconnecting")
             app.useBackendForTesting(backend)
+            if FakeSideChatBackend.enabled {
+                let side = FakeSideChatBackend(behind: backend)
+                app.useBackendForTesting(side)
+                app.devListen(side)
+            }
             if !FakeHerdrBackend.macSettings.isEmpty { app.devSeedSettings(.object(FakeHerdrBackend.macSettings)) }
             app.devUseAgents(AgentsModel(backend: backend), snapshot: env["ALMA_DEV_HERDR_LINK"] == "reconnecting" ? DevHerdrFixture.snapshot : nil)
             // ALMA_DEV_HERDR_PEERS=Studio,Old iMac!: more paired computers
@@ -124,7 +133,8 @@ struct DevHerdrSurface: View {
                 let snapshot = DevHerdrFixture.peer(i)
                 let peer = FakeHerdrBackend(reachable: !offline, snapshot: snapshot, name: name)
                 let link = PairingLink(target: URL(string: "https://peer\(i).local")!, e2e: false, code: "")
-                app.devUsePeer(Pairing(id: "dev-peer-\(i)", link: link, pairedAt: .now, name: name), AgentsModel(backend: peer), snapshot: offline ? snapshot : nil)
+                app.devUsePeer(Pairing(id: "dev-peer-\(i)", link: link, pairedAt: .now, name: name), AgentsModel(backend: FakeSideChatBackend.enabled ? FakeSideChatBackend(behind: peer) : peer),
+                               snapshot: offline ? snapshot : nil)
                 app.devSetPresence("dev-peer-\(i)", offline ? .offline : .online)
             }
             // ALMA_DEV_HERDR_PAIRED=1: the stand-in Mac ("Mac mini") and the
@@ -904,7 +914,8 @@ enum DevHerdrFixture {
     }
 
     /// A finished chat (p3, ALMA_DEV_HERDR_SENT=1) whose agent sent the
-    /// user files with `alma send`: one gone since, then a PDF and a picture.
+    /// user files with `alma send`: one gone since, then a PDF and a picture
+    /// through a variable, so only what the send printed names them.
     static var sentChat: JSONValue {
         [
             "start": 0, "end": 4000,
@@ -914,7 +925,7 @@ enum DevHerdrFixture {
                 ["id": "f3", "kind": "assistant", "time": iso(1170), "text": "Sent it to your phone."],
                 ["id": "f4", "kind": "user", "time": iso(300), "text": "Export the release notes as a PDF and send it to me, with the downloads chart."],
                 ["id": "f5", "kind": "tool", "time": iso(280), "tool": ["id": "m2", "name": "Bash", "done": true, "input": ["command": "pandoc NOTES.md -o \"/Users/me/alma/out/Release notes 0.4.670.pdf\"", "description": "Export the notes"], "result": ""]],
-                ["id": "f6", "kind": "tool", "time": iso(260), "tool": ["id": "m3", "name": "Bash", "done": true, "input": ["command": "alma send file \"/Users/me/alma/out/Release notes 0.4.670.pdf\" && alma send photo ~/alma/out/downloads.png", "description": "Send the notes and the chart"], "result": "Sent."]],
+                ["id": "f6", "kind": "tool", "time": iso(260), "tool": ["id": "m3", "name": "Bash", "done": true, "input": ["command": "A=$(command -v alma || echo ~/.local/bin/alma); \"$A\" send file \"/Users/me/alma/out/Release notes 0.4.670.pdf\"; \"$A\" send photo ~/alma/out/downloads.png; echo \"exit $?\"", "description": "Send the notes and the chart"], "result": "✅ Sent /Users/me/alma/out/Release notes 0.4.670.pdf to the user: it shows in their Alma chat as a file they can open.\n✅ Sent /Users/me/alma/out/downloads.png to the user: it shows in their Alma chat as a file they can open.\nexit 0"]],
                 ["id": "f6w", "kind": "tool", "time": iso(250), "tool": ["id": "m4", "name": "Bash", "done": true, "input": ["command": "alma send widget /Users/me/alma/out/downloads.html \"Downloads by platform\"", "description": "Send a live chart"], "result": "Sent."]],
                 ["id": "f7", "kind": "assistant", "time": iso(240), "text": "Sent you the release notes as a PDF, and the downloads chart."],
             ],
@@ -1149,6 +1160,13 @@ final class FakeHerdrBackend: Backend, @unchecked Sendable {
               let morning = Calendar.current.date(bySettingHour: 9, minute: 0, second: 0, of: day) else { return [:] }
         return [tab: (morning.timeIntervalSince1970 * 1000).rounded()]
     }()
+    /// The chats marked Done on the Mac (tabId -> unix ms); nil: too old.
+    private var doneTabs: [String: Double]? = {
+        let set = ProcessInfo.processInfo.environment["ALMA_DEV_HERDR_DONE"] ?? ""
+        if set == "none" { return nil }
+        let now = (Date.now.timeIntervalSince1970 * 1000).rounded()
+        return Dictionary(set.split(separator: ",").enumerated().map { (String($1), now - Double($0) * 60_000) }, uniquingKeysWith: { a, _ in a })
+    }()
     /// The Mac's archived chats, newest first.
     private var archived: [JSONValue] = ProcessInfo.processInfo.environment["ALMA_DEV_HERDR_ARCHIVED"] == "0" ? [] : DevHerdrFixture.archived
     /// The archive's settings: when idle chats sleep (Settings → Advanced).
@@ -1227,7 +1245,7 @@ final class FakeHerdrBackend: Backend, @unchecked Sendable {
 
     /// A pane's queue, as its computer sends it.
     func queue(_ list: [HerdrQueuedMessage], in pane: String) {
-        let msg: JSONValue = ["type": "queued", "queued": .array(list.map { ["id": .string($0.id), "text": .string($0.text)] })]
+        let msg: JSONValue = ["type": "queued", "queued": .array(list.map { ["id": .string($0.id), "text": .string($0.text), "editable": .bool($0.editable)] })]
         lock.withLock { chatStreams[pane] }?.push(String(decoding: msg.encoded(), as: UTF8.self))
     }
     /// ALMA_DEV_HERDR_WT_FAIL has failed its one try.
@@ -1396,7 +1414,7 @@ final class FakeHerdrBackend: Backend, @unchecked Sendable {
                 try? await Task.sleep(for: .seconds(0.7))
                 // Done meanwhile: then it is one sent at rest.
                 guard lock.withLock({ echoStatus[pane] == "working" }) else { return echoQueue(text, pane: pane) }
-                return change { $0.append(.init(id: UUID().uuidString, text: text)) }
+                return change { $0.append(.init(id: UUID().uuidString, text: text, editable: true)) }
             }
             try? await Task.sleep(for: .seconds(1))
             lock.withLock { echoStatus[pane] = "working" }
@@ -1417,12 +1435,34 @@ final class FakeHerdrBackend: Backend, @unchecked Sendable {
                 }) else { break }
                 say("user", next.text)
                 try? await Task.sleep(for: .seconds(0.06))
-                change { $0.removeFirst() }
+                change { $0.removeAll { $0.id == next.id } }
                 try? await Task.sleep(for: .seconds(1.5))
                 say("assistant", "Done. The row keeps its place now.")
             }
             pushSnapshot()
         }
+    }
+
+    /// What a test's agent answers to the queue taken back, in place of what
+    /// waits in echoWaits.
+    var gives: (@Sendable () async throws -> JSONValue)?
+
+    /// POST /api/herdr/queue/take: the queue is empty a moment before the
+    /// words are here, as on a real Mac.
+    private func takeQueue(_ pane: String) async throws -> JSONValue {
+        if let gives { return try await gives() }
+        try? await Task.sleep(for: .seconds(0.4))
+        let all = lock.withLock { echoWaits.removeValue(forKey: pane) ?? [] }
+        guard !all.isEmpty else { return ["error": ["code": "queue_empty", "message": "the agent has taken the message in already"]] }
+        queue([], in: pane)
+        try? await Task.sleep(for: .seconds(0.8))
+        var files: [JSONValue] = [], words: [String] = []
+        for m in all {
+            var parts = m.text.split(separator: " ", omittingEmptySubsequences: false)[...]
+            while let path = parts.first, path.contains("/uploads/") { files.append(.string(String(parts.removeFirst()))) }
+            if !parts.isEmpty { words.append(parts.joined(separator: " ")) }
+        }
+        return ["ok": true, "text": .string(words.joined(separator: "\n")), "attachments": .array(files)]
     }
 
     private func append(_ item: JSONValue, pane: String) {
@@ -1584,6 +1624,7 @@ final class FakeHerdrBackend: Backend, @unchecked Sendable {
                 } else if let tab = put?["tab"]?.string, !tab.isEmpty {
                     if let ms = put?["until"]?.double, ms.isFinite, ms > nowMs {
                         laterTabs[tab] = ms.rounded()
+                        doneTabs?[tab] = nil
                     } else {
                         laterTabs.removeValue(forKey: tab)
                     }
@@ -1593,6 +1634,19 @@ final class FakeHerdrBackend: Backend, @unchecked Sendable {
                 return out
             }
             json = ["tabs": .object(tabsObj)]
+        } else if path.hasPrefix("/api/herdr/done") {
+            let put = method == "PUT" ? body.flatMap { JSONValue.parse($0) } : nil
+            let kept: [String: JSONValue]? = lock.withLock {
+                if let tab = put?["tab"]?.string, !tab.isEmpty, doneTabs != nil {
+                    let now = (Date.now.timeIntervalSince1970 * 1000).rounded()
+                    let at = put?["done"]?.double.map { min($0, now) } ?? (put?["done"]?.bool == true ? now : 0)
+                    doneTabs?[tab] = at > 0 ? at : nil
+                    if at > 0 { laterTabs.removeValue(forKey: tab) }
+                }
+                return doneTabs?.mapValues { .number($0) }
+            }
+            guard let kept else { return HTTPResponse(status: 404, headers: [:], body: Data()) }
+            json = ["tabs": .object(kept)]
         } else if path.hasPrefix("/api/herdr/archive") {
             json = archiveRoute(method, path, body: body.flatMap { JSONValue.parse($0) })
         } else if path.hasPrefix("/api/fs/mkdir") {
@@ -1697,6 +1751,8 @@ final class FakeHerdrBackend: Backend, @unchecked Sendable {
             json = DevSwarmFixture.enabled && (pane == nil || pane == "p4") ? DevSwarmFixture.handle(method, path, body: body) : ["swarm": .null]
         } else if path.hasPrefix("/api/herdr/chat"), trust {
             json = ["error": ["code": "no_agent_session"]]
+        } else if path == "/api/herdr/queue/take" {
+            json = try await takeQueue(body.flatMap { JSONValue.parse($0) }?["pane_id"]?.string ?? "")
         } else if path.hasPrefix("/api/herdr/rewind") {
             if method == "POST" { try await Task.sleep(for: .seconds(1.5)) }
             json = rewindRoute(method, path, body: body.flatMap { JSONValue.parse($0) }, edit: edit)

@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -55,6 +54,7 @@ import me.yetone.alma.design.T
 import me.yetone.alma.design.Theme
 import me.yetone.alma.design.pressable
 import me.yetone.alma.networking.AlmaApi
+import me.yetone.alma.networking.OwnTraffic
 import me.yetone.alma.support.ErrorText
 import me.yetone.alma.support.Haptics
 import java.io.File
@@ -133,7 +133,7 @@ object ChatFileParts {
         val tmp = File(dir, ".${file.name}.part")
         if (path != null) {
             val backend = app?.backend(computer) ?: throw Failure("Not connected to your computer.")
-            val (head, body) = backend.stream("GET", path)
+            val (head, body) = OwnTraffic.on { backend.stream("GET", path) }
             if (head.status !in 200..299) {
                 runCatching { body.cancel() }
                 throw Failure(if (head.status == 404) "This file is no longer on your computer." else "Couldn't open")
@@ -141,7 +141,7 @@ object ChatFileParts {
             try {
                 withContext(Dispatchers.IO) {
                     dir.mkdirs()
-                    tmp.outputStream().use { out -> for (chunk in body.chunks) out.write(chunk) }
+                    tmp.outputStream().use { out -> for (chunk in body.chunks) { OwnTraffic.heard(); out.write(chunk) } }
                 }
             } catch (e: Throwable) {
                 runCatching { body.cancel() }
@@ -306,10 +306,7 @@ fun ChatVideoCard(url: String, name: String) {
                 contentAlignment = Alignment.Center,
             ) {
                 if (loading) Spinner(SpinnerSize.small)
-                else Sym(
-                    if (failure == null) "play.fill" else "arrow.clockwise", 20.dp, Theme.Text.primary,
-                    Modifier.offset(x = if (failure == null) 2.dp else 0.dp),
-                )
+                else Sym(if (failure == null) "play.fill" else "arrow.clockwise", 20.dp, Theme.Text.primary)
             }
             T(
                 failure ?: name, IosFont.caption2, Theme.Text.secondary,
